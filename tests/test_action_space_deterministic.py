@@ -165,10 +165,10 @@ def test_has_control_allows_any_play_counts():
     ids = env.action_masker.full_mask_indices(
         hand=hand,
         last_played_cards=[],
-        pass_allowed=True,  # wrapper will allow pass when not first play
+        pass_allowed=False,  # the engine rejects passing when leading
         is_first_play=False,
         has_control=True,
     )
 
     assert mask.sum() == len(ids)
-    assert bool(mask[0]) is True
+    assert not mask[0]

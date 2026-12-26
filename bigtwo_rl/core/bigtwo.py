@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from bigtwo_rl.core.cards import encode
+from bigtwo_rl.core.game.hand_classification import compute_key_and_hand_type
 from bigtwo_rl.core.game.types import Hand
 
 
@@ -90,11 +91,14 @@ class ToyBigTwoFullRules:
         self.reset()
 
     def reset(self, seed: int | None = None) -> dict[str, Any]:
-        if seed:
+        if seed is not None:
             random.seed(seed)
         # Deal cards
         deck = np.arange(52)  # 0..51 = 13 ranks × 4 suits
-        np.random.shuffle(deck)
+        if seed is not None:
+            np.random.default_rng(seed).shuffle(deck)  # reproducible, leaves the global RNG alone
+        else:
+            np.random.shuffle(deck)
 
         # Initialize hands as boolean numpy arrays
         self.hands = np.zeros((self.num_players, 52), dtype=bool)
@@ -102,7 +106,7 @@ class ToyBigTwoFullRules:
             player_cards = deck[i :: self.num_players]
             self.hands[i, player_cards] = True
 
-        # Initialize move history tracking (last 5 moves) - only if enabled
+        # Full move history of the current game (lets agents count cards) - only if enabled
         if self.track_move_history:
             self.move_history = []  # List of (cards_mask, player_idx, move_type) tuples
 
@@ -430,8 +434,15 @@ class ToyBigTwoFullRules:
 
         player = self.current_player
         moves = self.legal_moves(player)
-        move = moves[action]
+        reward = self._apply_move(player, moves[action])
+        return self._get_obs(), reward, self.done, {}
 
+    def _apply_move(
+        self,
+        player: int,
+        move: np.ndarray | list[int],
+    ) -> list[float]:
+        """Apply an already validated move, advance the turn and return rewards."""
         # Support numpy mask or list of indices
         if isinstance(move, np.ndarray):
             if np.any(move):
@@ -442,14 +453,12 @@ class ToyBigTwoFullRules:
                 self.last_play = (last_play_array, player)
                 self.passes_in_row = 0
 
-                # Add to move history (keep last 5 moves) - only if enabled
+                # Add to move history - only if enabled
                 if self.track_move_history:
                     move_type = self._get_move_type(last_play_array)
                     self.move_history.append(
                         (last_play_array.copy(), player, move_type),
                     )
-                    if len(self.move_history) > 5:
-                        self.move_history.pop(0)
             else:
                 # PASS
                 self.passes_in_row += 1
@@ -462,8 +471,6 @@ class ToyBigTwoFullRules:
                 if self.track_move_history:
                     pass_array = np.zeros(52, dtype=bool)
                     self.move_history.append((pass_array.copy(), player, "Pass"))
-                    if len(self.move_history) > 5:
-                        self.move_history.pop(0)
         elif move:  # list of indices non-empty
             # Remove played cards from hand (set to False)
             self.hands[player, move] = False
@@ -501,7 +508,7 @@ class ToyBigTwoFullRules:
 
         # Rotate turn
         self.current_player = (self.current_player + 1) % self.num_players
-        return self._get_obs(), reward, self.done, {}
+        return reward
 
     def _can_potentially_beat_5_card(
         self,
@@ -958,29 +965,41 @@ class ToyBigTwoFullRules:
         if player != self.current_player:
             return False
 
-        if not slot_indices:  # Pass move
-            # Find pass in legal moves
-            legal_moves = self.legal_moves(player)
-            pass_move = np.zeros(52, dtype=bool)
-            for i, legal_move in enumerate(legal_moves):
-                if np.array_equal(legal_move, pass_move):
-                    self.step(i)
-                    return True
-            return False  # Pass not allowed
-
-        # Convert slot indices to game move
-        game_move = self._slot_indices_to_game_move(player, slot_indices)
-        if game_move is None:
+        if self.done:
             return False
 
-        # Find matching legal move
-        legal_moves = self.legal_moves(player)
-        for i, legal_move in enumerate(legal_moves):
-            if np.array_equal(game_move, legal_move):
-                self.step(i)
-                return True
+        if not slot_indices:  # Pass move
+            if self.last_play is None:
+                return False  # Pass not allowed when leading
+            self._apply_move(player, np.zeros(52, dtype=bool))
+            return True
 
-        return False  # Move not legal
+        game_move = self._slot_indices_to_game_move(player, slot_indices)
+        if game_move is None or not self._is_legal_play(game_move):
+            return False
+        self._apply_move(player, game_move)
+        return True
+
+    def _is_legal_play(self, move: np.ndarray) -> bool:
+        """Check a non-pass play with the same rules the action mask uses."""
+        cards = np.flatnonzero(move).tolist()
+        try:
+            key, kind = compute_key_and_hand_type(cards)
+        except ValueError:
+            return False
+        if self.last_play is None:
+            is_game_start = bool(np.all(self.hands.sum(axis=1) == 13))
+            return not is_game_start or bool(move[0])  # opening play must contain 3D
+        last_cards = np.flatnonzero(self.last_play[0]).tolist()
+        if len(last_cards) != len(cards):
+            return False
+        try:
+            last_key, last_kind = compute_key_and_hand_type(last_cards)
+        except ValueError:
+            return False
+        if kind != last_kind:
+            return last_kind < kind
+        return key > last_key
 
     def _slot_indices_to_game_move(self, player: int, slot_indices: list[int]) -> np.ndarray | None:
         """Convert Hand slot indices to 52-card boolean array for game engine.

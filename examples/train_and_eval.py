@@ -60,7 +60,7 @@ def play_one_game(agents: list, seed: int | None = None) -> int:
             is_first_play=is_first,
             move_history=getattr(game, "move_history", None),
             has_control=(game.last_play is None) and (not is_first),
-            can_pass=(not is_first),
+            can_pass=game.last_play is not None,
         )
 
         # Build action mask using the same action masker as wrapper
@@ -69,7 +69,7 @@ def play_one_game(agents: list, seed: int | None = None) -> int:
         if not hasattr(game, "_action_masker"):
             game._action_masker = ActionMaskBuilder(BitsetFiveCardEngine())
 
-        pass_allowed = not is_first
+        pass_allowed = game.last_play is not None
         mask_indices = game._action_masker.full_mask_indices(
             hand,
             last_played,

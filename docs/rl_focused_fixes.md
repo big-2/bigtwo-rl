@@ -1,5 +1,7 @@
 # RL Current State (Feb 2026)
 
+> Superseded by [strategy_and_creativity.md](strategy_and_creativity.md). Results below predate the credit, memory and seeding fixes.
+
 This file tracks only the current state that matters for ongoing work.
 
 ## What Is In Place

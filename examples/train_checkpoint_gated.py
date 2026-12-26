@@ -113,12 +113,12 @@ def behavior_probe(model_path: str, games: int, seed: int) -> dict[str, float]:
                 is_first_play=is_first,
                 move_history=getattr(game, "move_history", None),
                 has_control=has_control,
-                can_pass=(not is_first),
+                can_pass=not (is_first or has_control),
             )
             valid_ids = masker.full_mask_indices(
                 hand,
                 last_played,
-                pass_allowed=not is_first,
+                pass_allowed=not (is_first or has_control),
                 is_first_play=is_first,
                 has_control=has_control,
             )

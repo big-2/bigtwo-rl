@@ -22,6 +22,7 @@ class MultiPlayerRolloutBuffer(MaskableRolloutBuffer):
     ):
         self.n_envs = n_envs
         self.player_who_moved = None
+        self.game_end = None  # True where a turn was its player's last of a finished game
         self.last_player_positions = [{i: deque(maxlen=4) for i in range(4)} for _ in range(n_envs)]
         self.immediate_rewards_assigned = 0
         self.games_completed = 0
@@ -76,6 +77,7 @@ class MultiPlayerRolloutBuffer(MaskableRolloutBuffer):
             "values": np.array(self.values[sl], copy=True),
             "log_probs": np.array(self.log_probs[sl], copy=True),
             "player_who_moved": np.array(self.player_who_moved[sl], copy=True),
+            "game_end": np.array(self.game_end[sl], copy=True),
         }
         if hasattr(self, "action_masks") and self.action_masks is not None:
             carry["action_masks"] = np.array(self.action_masks[sl], copy=True)
@@ -105,6 +107,7 @@ class MultiPlayerRolloutBuffer(MaskableRolloutBuffer):
         self.values[:n] = carryover["values"][:n]
         self.log_probs[:n] = carryover["log_probs"][:n]
         self.player_who_moved[:n] = carryover["player_who_moved"][:n]
+        self.game_end[:n] = carryover["game_end"][:n]
         if "action_masks" in carryover and hasattr(self, "action_masks") and self.action_masks is not None:
             self.action_masks[:n] = carryover["action_masks"][:n]
 
@@ -147,22 +150,26 @@ class MultiPlayerRolloutBuffer(MaskableRolloutBuffer):
         return np.full(self.n_envs, int(current_player), dtype=int)
 
     def _assign_final_game_rewards_immediately(self, game_rewards: list | np.ndarray, env_idx: int) -> None:
-        """Assign terminal rewards to the last 4 turns in a specific env stream."""
+        """Give each player's last turn of the finished game its terminal reward.
+
+        Those turns are flagged in ``game_end`` so GAE stops there: the reward flows back
+        through the same player's earlier turns but never into the next game.
+        """
         if len(game_rewards) != 4:
             return
 
-        positions_to_assign = [((self.pos - i) % self.buffer_size) for i in range(1, 5) if self.pos >= i]
-        while len(positions_to_assign) < 4:
-            positions_to_assign.append(0)
+        last_turn: dict[int, int] = {}
+        for pos in range(self.pos - 1, -1, -1):
+            if len(last_turn) == 4 or self.game_end[pos, env_idx]:
+                break
+            player = int(self.player_who_moved[pos, env_idx])
+            if 0 <= player < 4:
+                last_turn.setdefault(player, pos)
 
-        for i, buffer_pos in enumerate(positions_to_assign):
-            player_who_moved = int(self.player_who_moved[buffer_pos, env_idx])
-            if 0 <= player_who_moved < 4:
-                self.rewards[buffer_pos, env_idx] = game_rewards[player_who_moved]
-                self.immediate_rewards_assigned += 1
-                if i > 0:
-                    next_pos = (buffer_pos + 1) % self.buffer_size
-                    self.episode_starts[next_pos, env_idx] = True
+        for player, pos in last_turn.items():
+            self.rewards[pos, env_idx] = game_rewards[player]
+            self.game_end[pos, env_idx] = True
+            self.immediate_rewards_assigned += 1
         for player_idx in range(4):
             self.last_player_positions[env_idx][player_idx].clear()
 
@@ -176,33 +183,29 @@ class MultiPlayerRolloutBuffer(MaskableRolloutBuffer):
         self.games_completed += 1
 
     def compute_multi_player_gae(self, gamma: float, gae_lambda: float) -> None:
-        """Compute GAE per-player and per-env stream."""
+        """Compute GAE per-player and per-env stream.
+
+        A player's final turn in the buffer that did not end a game has no successor to
+        bootstrap from, so its advantage is 0; carryover retrains it in the next rollout.
+        """
         advantages = np.zeros_like(self.rewards)
 
         for env_idx in range(self.n_envs):
-            for player_id in range(4):
-                last_gae_lam = 0.0
-                player_steps = [
-                    step_idx for step_idx in range(self.buffer_size)
-                    if self.player_who_moved[step_idx, env_idx] == player_id
-                ]
-                for i in reversed(range(len(player_steps))):
-                    step_idx = player_steps[i]
-                    if i + 1 < len(player_steps):
-                        next_step_idx = player_steps[i + 1]
-                        next_non_terminal = 1.0 - self.episode_starts[next_step_idx, env_idx]
-                        next_values = self.values[next_step_idx, env_idx]
-                    else:
-                        next_non_terminal = 0.0
-                        next_values = 0.0
-
-                    delta = (
-                        self.rewards[step_idx, env_idx]
-                        + gamma * next_values * next_non_terminal
-                        - self.values[step_idx, env_idx]
-                    )
-                    last_gae_lam = delta + gamma * gae_lambda * next_non_terminal * last_gae_lam
-                    advantages[step_idx, env_idx] = last_gae_lam
+            next_value: list[float | None] = [None] * 4
+            next_adv = [0.0] * 4
+            for t in range(self.buffer_size - 1, -1, -1):
+                player = int(self.player_who_moved[t, env_idx])
+                value = self.values[t, env_idx]
+                if self.game_end[t, env_idx]:
+                    adv = self.rewards[t, env_idx] - value
+                elif next_value[player] is None:
+                    adv = 0.0
+                else:
+                    delta = self.rewards[t, env_idx] + gamma * next_value[player] - value
+                    adv = delta + gamma * gae_lambda * next_adv[player]
+                advantages[t, env_idx] = adv
+                next_adv[player] = adv
+                next_value[player] = value
 
         self.advantages = advantages
         self.returns = advantages + self.values
@@ -221,6 +224,7 @@ class MultiPlayerRolloutBuffer(MaskableRolloutBuffer):
         """Reset the buffer and clear player tracking/statistics."""
         super().reset()
         self.player_who_moved = np.zeros((self.buffer_size, self.n_envs), dtype=int)
+        self.game_end = np.zeros((self.buffer_size, self.n_envs), dtype=bool)
         self.last_player_positions = [{i: deque(maxlen=4) for i in range(4)} for _ in range(self.n_envs)]
         self.immediate_rewards_assigned = 0
         self.games_completed = 0

@@ -53,12 +53,12 @@ def play_one_game(
             is_first_play=is_first,
             move_history=getattr(game, "move_history", None),
             has_control=has_control,
-            can_pass=(not is_first),
+            can_pass=not (is_first or has_control),
         )
         valid_ids = masker.full_mask_indices(
             hand,
             last_played,
-            pass_allowed=not is_first,
+            pass_allowed=not (is_first or has_control),
             is_first_play=is_first,
             has_control=has_control,
         )
@@ -93,6 +93,7 @@ def evaluate(model_path: str, games: int, strategy: str, seed: int, opponent: st
     else:
         opponents = [RandomAgent("R1"), RandomAgent("R2"), RandomAgent("R3")]
     rng = np.random.default_rng(seed)
+    np.random.seed(seed)  # agents sample moves from the global RNG
 
     wins = 0
     for _ in range(games):

@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Big Two bot strategy</title>
+<meta name="claude:search" content="Dashboard of Big Two card bots over simulated games. Replays winning games card by card on a wine-red table, then compares win rates and creativity metrics such as saving a big 2 for the end, keeping a straight together, and holding back when a card could be played. Also known as a strategy report, bot benchmark or game replay viewer.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Zilla+Slab:wght@600;700&family=Instrument+Sans:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#17100f);--ink:light-dark(#1f1413,#f5eceb);--soft:light-dark(#6b5a58,#b5a3a0);--line:light-dark(#e6dcda,#3a2a28);--ref:light-dark(#b9aba8,#6d5a57);--bot:light-dark(#c4162a,#ef4a57);--table:#5a0f1c;--deep:#430a14;--felt:#f8e9e4;--gold:#ffc94d}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Zilla Slab",Georgia,serif;line-height:1.1;margin:0;text-wrap:balance}
+h1{font-size:clamp(32px,4.6vw,50px)}h2{font-size:clamp(26px,3vw,34px)}h3{font-size:19px}
+p{margin:0;max-width:68ch}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.in{max-width:1240px;margin:auto;display:grid;gap:28px}
+.table{background:var(--table);color:var(--felt)}
+.top{display:grid;gap:12px}
+.nums{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px 28px;margin:0}.nums div{display:grid;align-content:start}
+.nums dd{margin:0;font:700 34px/1.1 "Zilla Slab",Georgia,serif}.nums dt{order:2;font-size:14px}
+.stage{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:24px;align-items:stretch}
+.board{background:var(--deep);border-radius:18px;padding:18px;display:grid;grid-template:"l t r" auto "l c r" minmax(130px,1fr) "b b b" auto/minmax(0,1fr) minmax(0,1.5fr) minmax(0,1fr);gap:14px}
+.seat{font-size:14px;text-align:center;align-self:center;display:grid;gap:6px;justify-items:center}
+.seat.on b{color:var(--gold)}.s1{grid-area:l}.s2{grid-area:t}.s3{grid-area:r}.s0{grid-area:b}
+.pile{grid-area:c;display:grid;place-content:center;justify-items:center;gap:8px;text-align:center;font-size:14px}
+.cards{display:flex;flex-wrap:wrap;justify-content:center;gap:4px}
+.card{width:40px;height:56px;border-radius:5px;background:#fff;color:#1f1413;display:grid;place-content:center;justify-items:center;font:700 18px/1 "Zilla Slab",Georgia,serif;box-shadow:0 2px 0 #0005}
+.card i{font:18px/1.1 system-ui;font-style:normal}.red{color:#c4162a}.card.up{transform:translateY(-8px);outline:3px solid var(--gold)}
+.backs{display:flex;justify-content:center}.backs i{width:14px;height:24px;border-radius:3px;background:#b3303f;border:1px solid var(--felt);margin-left:-7px}.backs i:first-child{margin:0}
+.side{display:grid;gap:14px;align-content:space-between}
+.say{min-height:104px;display:grid;gap:4px;align-content:start}.say b{color:var(--gold);font-weight:600}
+button,select{font:600 16px "Instrument Sans",system-ui,sans-serif;min-height:44px;border-radius:9px;border:1px solid #f8e9e466;background:transparent;color:var(--felt);padding:0 14px;cursor:pointer}
+select{width:100%;background:var(--deep)}select option{color:var(--felt);background:var(--deep)}
+button.go{background:var(--gold);color:#2a0710;border-color:var(--gold)}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.ctl{display:grid;grid-template-columns:1fr 1fr;gap:8px}label{display:grid;gap:6px;font-size:14px}
+input[type=range]{width:100%;accent-color:var(--gold);height:28px;margin:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:36px 48px}
+.panel{display:grid;gap:12px;align-content:start}.panel p{color:var(--soft);font-size:15px}
+.row{display:grid;grid-template-columns:112px minmax(0,1fr);gap:10px;align-items:center;font-size:14px;min-height:26px}
+.row span:first-child{text-align:right;overflow-wrap:anywhere;line-height:1.2}
+.track{position:relative;height:18px;margin-right:64px}.bar{position:absolute;top:0;height:18px;background:var(--ref);border-radius:0 4px 4px 0}
+.bar.neg{border-radius:4px 0 0 4px}.bot .bar{background:var(--bot)}.bot{font-weight:600}
+.val{position:absolute;top:1px;line-height:16px;background:linear-gradient(var(--bg),var(--bg)) content-box;white-space:nowrap;padding-inline:7px;font-variant-numeric:tabular-nums}
+.zero,.par{position:absolute;top:-5px;bottom:-5px;border-left:1px solid var(--line)}.par{border-left:1.5px dashed var(--soft)}
+.row:hover .track,.row:focus-visible .track{filter:brightness(1.12)}
+.key{display:flex;gap:20px;flex-wrap:wrap;font-size:14px;color:var(--soft)}.key i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);padding:7px 11px;border-radius:7px;font-size:14px;max-width:260px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:9px 12px;border-bottom:1px solid var(--line)}th{font-weight:600}.name{text-align:left}
+summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:center}dl.def{margin:0;display:grid;gap:12px}.def dt{font-weight:600}.def dd{margin:0;color:var(--soft);max-width:75ch}
+@media(max-width:820px){.stage{grid-template-columns:minmax(0,1fr)}.board{padding:12px;gap:10px}.say{min-height:76px}}
+@media(max-width:520px){.card{width:33px;height:47px;font-size:16px}.seat.s1 .backs,.seat.s3 .backs{display:none}.row{grid-template-columns:92px minmax(0,1fr)}table{font-size:13px}.scroll .name{position:sticky;left:0;background:var(--bg);width:36vw}}
+</style></head><body>
+<section class="band table"><div class="in">
+<div class="top"><h1 id="head"></h1><p id="sub"></p></div>
+<dl class="nums" id="nums"></dl>
+<div class="stage" id="stage"><div class="board" id="board" aria-live="polite"></div>
+<div class="side"><label for="pick">Highlight game<select id="pick"></select></label><div class="say" id="say"></div>
+<label for="seek"><span id="pos"></span><input type="range" id="seek" min="0" value="0"></label>
+<div class="ctl"><button id="prev">Back</button><button id="next">Forward</button><button id="key" class="go">Next key move</button><button id="play">Play</button></div></div></div>
+</div></section>
+<section class="band"><div class="in"><div class="top"><h2>Strength</h2><p id="strnote"></p></div>
+<div class="key"><span><i style="background:var(--bot)"></i>New bots</span><span><i style="background:var(--ref)"></i>Comparison</span></div>
+<div class="grid" id="strength"></div></div></section>
+<section class="band" style="padding-top:0"><div class="in"><div class="top"><h2>Creativity</h2><p id="crenote"></p></div><div class="grid" id="creative"></div></div></section>
+<section class="band" style="padding-top:0"><div class="in"><h2>Every number</h2><div class="scroll"><table id="all"></table></div>
+<details><summary>How each metric is measured</summary><dl class="def" id="defs"></dl></details></div></section>
+<div id="tip" hidden></div>
+<script>
+{
+const D=/*DATA*/null,$=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const S=D.strategy,isBot=n=>D.bots.includes(n),pc=(v,d=0)=>v==null?'n/a':(100*v).toFixed(d)+'%',pts=v=>v==null?'n/a':(v>0?'+':v<0?'−':'')+Math.abs(100*v).toFixed(1)+' pts';
+const lead=D.bots[0],W=(a,b)=>D.wins[a+'|'+b],best=(o)=>D.bots.reduce((a,b)=>W(b,o).p>W(a,o).p?b:a);
+const olds=D.opponents.filter(o=>o!=='Greedy'&&o!=='Rule-based');
+$('head').textContent=`${lead} wins ${pc(W(lead,'Greedy').p)} of games against three greedy players`;
+$('sub').textContent=`Break-even at a four-player table is 25%. Step through its highlight games below: these are picked to show each kind of play, not typical hands.`;
+const L=S[lead];
+$('nums').innerHTML=[[pc(L.creative_win_share),'of its wins include a creative play'],[L.play_counts.two_into_combo,`times it won with a big 2, then a five-card combo, in ${L.games} games`],[pc(L.hold_back_rate),'of the time it could beat the table, it held back'],[pts(L.surprise_gain),'win chance gained per unexpected move']].map(([v,t])=>`<div><dt>${esc(t)}</dt><dd>${esc(v)}</dd></div>`).join('');
+
+/* replay */
+const R=D.replays,rk='3456789TJQKA2',st='♦♣♥♠',card=(c,up)=>`<span class="card ${c%4%2?'':'red'} ${up?'up':''}">${rk[c>>2]=='T'?10:rk[c>>2]}<i>${st[c%4]}\uFE0E</i></span>`;
+const who=['Bot','Left','Across','Right'],names=m=>m.map(c=>(rk[c>>2]=='T'?10:rk[c>>2])+st[c%4]+'\uFE0E').join(' ');
+let g=0,k=0,timer=0;
+const seen={};$('pick').innerHTML=R.map((r,i)=>{seen[r.play]=(seen[r.play]||0)+1;return`<option value="${i}">${esc(D.plays[r.play])} (${seen[r.play]})</option>`}).join('');
+const stop=()=>{clearInterval(timer);timer=0;$('play').textContent='Play'};
+function draw(){
+ const r=R[g],h=r.hands.map(x=>[...x]);let pile=[],owner=-1,run=0;
+ for(let i=0;i<k;i++){const s=r.steps[i];if(s.m.length){h[s.s]=h[s.s].filter(c=>!s.m.includes(c));pile=s.m;owner=s.s;run=0}else if(++run==3){pile=[];owner=-1;run=0}}
+ const now=r.steps[k],end=k>=r.steps.length;
+ $('board').innerHTML=[1,2,3].map(p=>`<div class="seat s${p} ${!end&&now.s==p?'on':''}"><b>${who[p]}</b><div class="backs">${'<i></i>'.repeat(h[p].length)}</div>${h[p].length} card${h[p].length==1?'':'s'}</div>`).join('')
+ +`<div class="pile"><div class="cards">${pile.map(c=>card(c)).join('')}</div>${end?'Bot wins':pile.length?'Played by '+who[owner].toLowerCase():k?'New trick':'Opening move'}</div>`
+ +`<div class="seat s0 ${!end&&now.s==0?'on':''}"><div class="cards">${h[0].map(c=>card(c,!end&&now.s==0&&now.m.includes(c))).join('')||'Out of cards'}</div><b>Bot</b></div>`;
+ $('say').innerHTML=end?'<b>Game over</b><span>The bot is out of cards.</span>':`<b>${esc(now.n||(now.s?who[now.s]+' to move':'Bot to move'))}</b><span>${now.m.length?'Plays '+names(now.m):'Passes'}</span>${now.o?`<span>Obvious move: ${now.o.length?names(now.o):'pass'}</span>`:''}`;
+ $('pos').textContent=`Move ${Math.min(k+1,r.steps.length)} of ${r.steps.length}`;$('seek').max=r.steps.length;$('seek').value=k;
+ $('prev').disabled=!k;$('next').disabled=end;$('key').disabled=!r.steps.some((s,i)=>i>k&&s.n);
+}
+const go=n=>{k=Math.max(0,Math.min(R[g].steps.length,n));draw()};
+const firstKey=()=>{const mine=R[g].steps.flatMap((x,i)=>x.s==0&&x.m.length?[i]:[]);return mine.at(-2)??0};
+if(R.length){
+ $('pick').onchange=e=>{stop();g=+e.target.value;go(firstKey())};
+ $('prev').onclick=()=>{stop();go(k-1)};$('next').onclick=()=>{stop();go(k+1)};$('seek').oninput=e=>{stop();go(+e.target.value)};
+ $('key').onclick=()=>{stop();go(R[g].steps.findIndex((s,i)=>i>k&&s.n))};
+ $('play').onclick=()=>{if(timer)return stop();if(k>=R[g].steps.length)k=0;$('play').textContent='Pause';timer=setInterval(()=>{go(k+1);if(k>=R[g].steps.length)stop()},900)};
+ k=firstKey();draw();
+}else $('stage').hidden=true;
+
+/* bars */
+const bars=(title,text,rows,fmt,o={})=>{const v=rows.map(r=>r.v??0),hi=o.max??Math.max(...v,1e-9),lo=Math.min(0,...v),span=hi-lo||1,x=n=>100*(n-lo)/span;
+ return`<div class="panel"><h3>${esc(title)}</h3><p>${esc(text)}</p><div>${rows.map(r=>{const n=r.v??0;return`<div class="row ${isBot(r.n)?'bot':''}" tabindex="0" data-tip="${esc(r.n+': '+fmt(r.v)+(r.t?' '+r.t:''))}"><span>${esc(r.n)}</span><div class="track" style="${lo<0?'margin-left:64px':''}">${o.par?`<i class="par" style="left:${x(o.par)}%"></i>`:'<i class="zero" style="left:'+x(0)+'%"></i>'}<i class="bar ${n<0?'neg':''}" style="left:${x(Math.min(0,n))}%;width:${100*Math.abs(n)/span}%"></i><span class="val" style="${n<0?'right:'+(100-x(n))+'%':'left:'+x(n)+'%'}">${esc(fmt(r.v))}</span></div></div>`}).join('')}</div></div>`};
+$('strnote').textContent=`One player against three copies of the opponent, ${D.games} games each on the same deals with rotating seats. The dashed line is break-even, 25%. Hover or focus a bar for its margin of error.`;
+$('strength').innerHTML=D.opponents.map(o=>bars('Against '+(o==='Greedy'?'greedy players':o==='Rule-based'?'rule-based players':'“'+o+'”'),o==='Greedy'?'Always plays the lowest legal card.':o==='Rule-based'?'Hand-written strategy with combos and pairs.':'An earlier model.',D.players.filter(p=>W(p,o)).map(p=>({n:p,v:W(p,o).p,t:'±'+(100*W(p,o).ci).toFixed(1)+' pts'})),v=>pc(v),{par:.25,max:Math.max(.5,...Object.values(D.wins).map(w=>w.p))})).join('');
+
+const who2=Object.keys(S),M=[
+['creative_win_share','Wins with a creative play','Took control and went out, saved a combo, or passed to set up the finish.',pc,'Share of wins with at least one of: take control then go out with two or more cards; big 2 then five-card combo; saved five-card combo; pass then win the trick back.'],
+['two_into','Big 2, then combo to win','Beat a trick with a 2, everyone passed, then went out with five cards. Share of wins.',v=>pc(v,1),'The last two plays were a move topped by a 2 that beat someone and won the trick, then a five-card hand that emptied the hand.'],
+['control','Take control, then go out','Won a trick from an opponent, then finished with two or more cards. Share of wins.',pc,'As above, with any winning move and any finish of two or more cards.'],
+['saved','Saved a combo','Kept a five-card combo for 3+ turns despite a chance to spend it, then played it. Share of wins.',v=>pc(v,1),'The combo sat in hand at least three of the player’s own turns, and at least once they led something else or chose to pass while holding it.'],
+['hold_back_rate','Held back','Passed when it had a card that would beat the table.',pc,'Passes made while a legal play existed, divided by all turns following someone else when a legal play existed.'],
+['surprise_rate','Unexpected moves','Chose something other than the obvious, rule-based move.',pc,'Decisions where the ranks played differ from the rule-based player’s choice in the same spot. The rule-based player scores zero by definition.'],
+['surprise_gain','What unexpected moves are worth','Change in win chance compared with the obvious move. Below zero means different, but worse.',pts,'Both moves are played out from the true deal with rule-based play, and the average difference in wins is taken. Bots never see the true deal. The search bot plans with the same rule-based continuation, so this measure suits it; read it with the win rates.'],
+['twos_late','2s kept for the end','Share of its 2s played with seven or fewer cards in hand.',pc,'Counts each 2 played, by the size of the hand it left.'],
+['combo_broken','Combos broken up','Share of five-card combos split by playing one of their cards. Lower is more patient.',pc,'A combo counts as broken when a smaller play leaves no five-card hand where there was one.']];
+const X={two_into:s=>s.plays.two_into_combo,control:s=>s.plays.control_finish,saved:s=>s.plays.saved_combo},get=(n,m)=>X[m]?X[m](S[n]):S[n][m];
+$('crenote').textContent=`Measured over ${L.games} games per player at the same table: three rule-based opponents, same deals. Some patterns happen by luck, so compare each bot with the grey bars.`;
+$('creative').innerHTML=M.map(m=>bars(m[1],m[2],who2.map(n=>({n,v:get(n,m[0])})),m[3])).join('');
+const extra=[['two_combo_ready_count','Reached “2 plus combo” hand',v=>v,'Games where the hand came down to one or two 2s plus a five-card combo.'],['two_combo_won','…and won from there',pc,'Share of those games won.'],['hold_back_paid','Held back, next play won',pc,'After holding back, the next cards played won the trick or went out.'],['final_cards','Cards in winning play',v=>v?.toFixed(1)??'n/a','Average size of the final move.'],['cards_left','Cards left, all games',v=>v.toFixed(1),'Average cards left at the end, counting wins as zero.']];
+$('all').innerHTML=`<thead><tr><th class="name">Metric</th>${who2.map(n=>`<th>${esc(n)}</th>`).join('')}</tr></thead><tbody>`+[...D.opponents.map(o=>[0,'Win rate vs '+o,0,n=>W(n,o)?pc(W(n,o).p)+' ±'+(100*W(n,o).ci).toFixed(0):'–']),...M.map(m=>[m[0],m[1],m[3]]),...extra].map(m=>`<tr><td class="name">${esc(m[1])}</td>${who2.map(n=>`<td>${esc(m[0]?m[2](get(n,m[0])):m[3](n))}</td>`).join('')}</tr>`).join('')+'</tbody>';
+$('defs').innerHTML=[...M.map(m=>[m[1],m[4]]),...extra.map(m=>[m[1],m[3]])].map(([a,b])=>`<div><dt>${esc(a)}</dt><dd>${esc(b)}</dd></div>`).join('');
+const tip=$('tip'),show=(e,x,y)=>{tip.textContent=e.dataset.tip;tip.hidden=false;tip.style.left=Math.min(x+12,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=y+14+'px'};
+document.addEventListener('pointermove',e=>{const r=e.target.closest?.('[data-tip]');r?show(r,e.clientX,e.clientY):tip.hidden=true});
+document.addEventListener('focusin',e=>{const r=e.target.closest('[data-tip]');if(r&&r.matches(':focus-visible')){const b=r.getBoundingClientRect();show(r,b.left+120,b.top+8)}});
+document.addEventListener('focusout',()=>tip.hidden=true);
+}
+</script></body></html>

@@ -85,6 +85,7 @@ class BigTwoWrapper(gym.Env):
         self.player_experiences = []  # List of experiences for each player
         self.current_obs_per_player = {}  # Store observations when they act
         self._current_obs: np.ndarray = None  # Track latest observation
+        self._mask_cache: tuple[Any, np.ndarray] | None = None
 
         # Episode tracking
         self.games_completed = 0
@@ -146,6 +147,7 @@ class BigTwoWrapper(gym.Env):
 
         # Reset true self-play tracking
         self.player_experiences = []
+        self._mask_cache = None
         self.current_obs_per_player = {}
         self.games_completed = 0
         self.episode_complete = False
@@ -183,8 +185,8 @@ class BigTwoWrapper(gym.Env):
 
         current_player = self.game.current_player
 
-        # Store current player's observation
-        current_obs = self._get_observation(current_player)
+        # The policy acted on this observation; reuse it instead of rebuilding.
+        current_obs = self._current_obs
 
         # Validate action is legal
         action_mask = self.get_action_mask()
@@ -233,7 +235,7 @@ class BigTwoWrapper(gym.Env):
                 "done": self.game.done,
                 "game_index": self.games_completed,
                 "info": {},
-                "legal_moves_count": np.sum(self.get_action_mask()),
+                "legal_moves_count": len(legal_actions),
             },
         )
 
@@ -316,6 +318,15 @@ class BigTwoWrapper(gym.Env):
         if self.game.done or self.episode_complete:
             return np.zeros(self.action_space.n, dtype=bool)
 
+        # Rollout collection and step() both need the mask for the same state.
+        key = (
+            self.game.hands.tobytes(),
+            self.game.current_player,
+            None if self.game.last_play is None else self.game.last_play[0].tobytes(),
+        )
+        if self._mask_cache is not None and self._mask_cache[0] == key:
+            return self._mask_cache[1].copy()
+
         # Use Hand API methods directly - no format conversion needed!
         current_hand = self.game.get_player_hand(self.game.current_player)
         last_played_cards = self.game.get_last_played_cards_encoded()
@@ -325,7 +336,7 @@ class BigTwoWrapper(gym.Env):
         has_control = ((self.game.last_play is None) or (len(last_played_cards) == 0)) and (not is_first_play)
 
         # Get valid action indices from the action masker
-        pass_allowed = not is_first_play  # Can't pass on first play
+        pass_allowed = not (is_first_play or has_control)  # Can't pass when leading
         valid_action_ids = self.action_masker.full_mask_indices(
             current_hand,
             last_played_cards,
@@ -340,6 +351,7 @@ class BigTwoWrapper(gym.Env):
             if 0 <= action_id < self.action_space.n:
                 mask[action_id] = True
 
+        self._mask_cache = (key, mask.copy())
         return mask
 
     def action_masks(self) -> np.ndarray:
@@ -370,8 +382,8 @@ class BigTwoWrapper(gym.Env):
         if not hasattr(self, "obs_builder"):
             self.obs_builder = EnhancedObservationBuilder()
 
-        can_pass = not is_first_play
         has_control = ((self.game.last_play is None) or (len(last_played_cards) == 0)) and (not is_first_play)
+        can_pass = not (is_first_play or has_control)
         obs = self.obs_builder.build_observation(
             hand=player_hand,
             current_player=player,

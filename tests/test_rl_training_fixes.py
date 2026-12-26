@@ -46,7 +46,7 @@ def test_midgame_control_is_not_treated_as_first_play() -> None:
 
     mask = env.get_action_mask()
     assert mask.sum() > 0
-    assert bool(mask[0]) is True  # pass should be available when player has control
+    assert not mask[0]  # the leading player must play something
 
 
 def test_wrapper_rejects_basic_observation_mode() -> None:
@@ -82,7 +82,7 @@ def test_enhanced_observation_midgame_control_flags_are_consistent() -> None:
     # Flags at 400..402 are [has_control, is_first_play, can_pass].
     assert bool(obs[400]) is True
     assert bool(obs[401]) is False
-    assert bool(obs[402]) is True
+    assert bool(obs[402]) is False  # leading player may not pass
 
 
 def test_enhanced_high_card_bits_update_after_real_play() -> None:
@@ -374,6 +374,7 @@ def test_multi_player_gae_is_computed_per_env_stream() -> None:
     )
     buffer.values = np.zeros((4, 2), dtype=np.float32)
     buffer.episode_starts = np.zeros((4, 2), dtype=np.float32)
+    buffer.game_end[2:] = True  # each player's last turn ends the game
 
     buffer.compute_multi_player_gae(gamma=1.0, gae_lambda=1.0)
 
