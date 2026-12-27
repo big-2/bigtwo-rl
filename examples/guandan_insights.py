@@ -23,7 +23,7 @@ from guandan_rl.core.game import GuandanHand, partner_of, team_of
 from guandan_rl.core.match import Score
 from guandan_rl.core.moves import (
     BOMB, FULL_HOUSE, KIND_NAMES, PAIR, PASS, PLATE, SINGLE, STRAIGHT, STRAIGHT_FLUSH, TRIPLE, TUBE,
-    _split, _straight_flushes,
+    _split, _straight_flushes, legal_moves,
 )
 
 REGULAR = (SINGLE, PAIR, TRIPLE, FULL_HOUSE, STRAIGHT, TUBE, PLATE)
@@ -69,7 +69,29 @@ def candidate_tests(game: GuandanHand, moves: list, values: np.ndarray) -> list[
     mine = game.cards_left[me]
     regular = best(lambda m: PASS < m.kind < BOMB)
     bomb = best(lambda m: m.kind >= BOMB)
+    natural, _ = _split(game.hands[me], game.level)
+    ranks = [sum(natural[r * 4 : r * 4 + 4]) for r in range(13)]
+
+    def breaks_bomb(m) -> bool:
+        """Whether a normal play takes cards out of a natural four-of-a-kind or better."""
+        used = [0] * 13
+        for c in m.cards:
+            if c < SMALL_JOKER and c != wild:
+                used[c >> 2] += 1
+        return PASS < m.kind < BOMB and any(u and n >= 4 > n - u for u, n in zip(used, ranks, strict=True))
+
+    breaking, intact = best(breaks_bomb), best(lambda m: PASS < m.kind < BOMB and not breaks_bomb(m))
     if game.last_move is None:
+        add("lead by breaking a bomb vs keeping it whole", stage(mine), breaking, intact)
+        for name, seat in (("partner", partner_of(me)), ("next opponent", (me + 1) % 4), ("last opponent", (me + 3) % 4)):
+            for size, kind in ((1, SINGLE), (2, PAIR)):
+                if game.cards_left[seat] == size:
+                    this = best(lambda m, k=kind: m.kind == k)
+                    other = best(lambda m, k=kind: PASS < m.kind < BOMB and m.kind != k)
+                    add(f"lead a {KIND_NAMES[kind]} when a player has {size} left", name, this, other)
+        long = best(lambda m: m.kind in (STRAIGHT, TUBE, PLATE, FULL_HOUSE))
+        short = best(lambda m: m.kind in (SINGLE, PAIR, TRIPLE))
+        add("lead 5-6 card combo vs single/pair/triple", stage(mine), long, short)
         for kind in REGULAR:
             this = best(lambda m, k=kind: m.kind == k)
             other = best(lambda m, k=kind: PASS < m.kind < BOMB and m.kind != k)
@@ -90,7 +112,18 @@ def candidate_tests(game: GuandanHand, moves: list, values: np.ndarray) -> list[
             add("bomb partner vs pass", "all", bomb, pass_)
         return out
     left = game.cards_left[owner]
+    if regular is None and bomb is not None:
+        rest = np.array(game.hands[me])
+        np.subtract.at(rest, list(moves[bomb].cards), 1)
+        turns, bombs = turns_needed(rest, game.level)
+        size = "0-1" if turns <= 1 else "2" if turns == 2 else "3-4" if turns <= 4 else "5-6" if turns <= 6 else "7+"
+        add("bomb opponent vs pass, by turns I still need after it", size, bomb, pass_)
+        add("bomb opponent vs pass, by bombs kept after it", "2+" if bombs > 1 else str(bombs), bomb, pass_)
+        close = "1-2" if left <= 2 else "3-5" if left <= 5 else "6-10" if left <= 10 else "11+"
+        add("bomb opponent vs pass, by cards they have", close, bomb, pass_)
+        add("bomb opponent vs pass, partner status", "out" if not game.cards_left[partner_of(me)] else "still in", bomb, pass_)
     if game.last_move.kind < BOMB:
+        add("beat by breaking a bomb vs pass", f"opponent has {stage(left)}", breaking if intact is None else None, pass_)
         add("beat opponent normally vs pass", f"opponent has {stage(left)}", regular, pass_)
         if regular is None:
             add("bomb opponent vs pass (nothing else beats it)", f"opponent has {stage(left)}", bomb, pass_)
@@ -107,6 +140,19 @@ def candidate_tests(game: GuandanHand, moves: list, values: np.ndarray) -> list[
     else:
         add("over-bomb opponent vs pass", f"opponent has {stage(left)}", bomb, pass_)
     return out
+
+
+def turns_needed(hand: np.ndarray, level: int) -> tuple[int, int]:
+    """Rough (normal plays, bombs) needed to empty a hand: bombs first, then longest combinations."""
+    hand, turns, bombs = np.array(hand), 0, 0
+    while hand.any():
+        moves = legal_moves(hand, level)
+        # Among bombs take the largest; otherwise the most cards, then the lowest.
+        move = max(moves, key=lambda m: (m.kind >= BOMB, len(m.cards), -m.key))
+        np.subtract.at(hand, list(move.cards), 1)
+        bombs += move.kind >= BOMB
+        turns += move.kind < BOMB
+    return turns, bombs
 
 
 def _bomb_count(hand: np.ndarray, level: int) -> int:
@@ -145,7 +191,7 @@ def play_out(agent: DMCAgent, games: list[GuandanHand], scores: list[Score], wid
 
 def simulate(args: tuple) -> dict:
     """Worker: play hands, log behaviour, and run what-if playouts."""
-    path, hands, tests_per_hand, seed = args
+    path, hands, tests_per_hand, seed, only = args
     torch.set_num_threads(1)
     agent, rng = DMCAgent.load(path), np.random.default_rng((seed, 77))
     games, scores = [], []
@@ -174,7 +220,7 @@ def simulate(args: tuple) -> dict:
                     max(options) >= BOMB, len(moves) > 1, moves[pick].cards.count(wild_card(game.level)),
                     game.cards_left[game.last_player] if last else 0, bool(options & set(REGULAR)),
                 ))
-                tests = candidate_tests(game, moves, value)
+                tests = [t for t in candidate_tests(game, moves, value) if not only or any(o in t[0] for o in only)]
                 if tests:
                     question, bucket, a, b = tests[rng.integers(len(tests))]
                     snapshot = copy.deepcopy(game)
@@ -274,6 +320,11 @@ def summarise(parts: list[dict]) -> dict:
     left = np.array(merged["bombs_left"])
     out["hands_ending_with_unused_bomb"] = float((left > 0).any(axis=1).mean())
 
+    def level_stats(rows: list[tuple]) -> list[float] | None:
+        """Mean, standard error and count of the level difference."""
+        x = [r[0] for r in rows]
+        return [float(np.mean(x)), float(np.std(x) / np.sqrt(len(x))), len(x)] if len(x) >= 50 else None
+
     tests = defaultdict(list)
     for question, bucket, a, b, chose_a, chose_b in merged["what_if"]:
         tests[question, bucket].append((a - b, (a > 0) - (b > 0), chose_a, chose_b))
@@ -284,6 +335,8 @@ def summarise(parts: list[dict]) -> dict:
             "stderr": float(np.std([r[0] for r in rows]) / np.sqrt(len(rows))),
             "win_rate": float(np.mean([r[1] for r in rows])),
             "agent_picks_first": float(np.mean([r[2] for r in rows])),
+            "when_agent_picks_first": level_stats([r for r in rows if r[2]]),
+            "when_agent_does_not": level_stats([r for r in rows if not r[2]]),
         }
         for (q, bucket), rows in sorted(tests.items()) if len(rows) >= 100
     ]
@@ -295,13 +348,14 @@ def main() -> None:
     parser.add_argument("model")
     parser.add_argument("--hands", type=int, default=8000)
     parser.add_argument("--tests-per-hand", type=int, default=6, help="what-if decisions sampled per hand")
+    parser.add_argument("--only", nargs="*", default=[], help="keep what-if questions containing any of these strings")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", help="write JSON here instead of stdout")
     args = parser.parse_args()
     chunk = 500
     seeds = [args.seed * 100_000 + i for i in range(max(1, args.hands // chunk))]
-    jobs = [(args.model, chunk, args.tests_per_hand, seed) for seed in seeds]
+    jobs = [(args.model, chunk, args.tests_per_hand, seed, args.only) for seed in seeds]
     with mp.get_context("spawn").Pool(args.workers) as pool:
         text = json.dumps(summarise(pool.map(simulate, jobs, chunksize=1)), indent=1)
     if args.out:
