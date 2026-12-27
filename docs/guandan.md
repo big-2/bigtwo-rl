@@ -57,6 +57,8 @@ Baselines: `random` < `greedy` (weakest legal move, ignores teams) < `heuristic`
 Hand results use duplicate deals: each deal is played twice with teams swapped, so
 card luck largely cancels. `avg_levels` is levels won per hand, from -3 to +3.
 
+Strategy findings from self-play are in [guandan_strategy.md](guandan_strategy.md).
+
 ## Overfitting warning
 All ~40 decisions in a hand share one target, so the network can memorise hands instead
 of learning values. With 1.5 updates per sample, a 4-iteration window and lr 3e-4, play
