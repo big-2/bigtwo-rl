@@ -59,6 +59,28 @@ card luck largely cancels. `avg_levels` is levels won per hand, from -3 to +3.
 
 Strategy findings from self-play are in [guandan_strategy.md](guandan_strategy.md).
 
+## Fast engine and search-guided training
+`guandan_rs/` is a Rust copy of the rules, features, network inference and self-play loop. Tests check it
+against the Python version move for move. Build it once, then train:
+```bash
+pip install maturin
+cd guandan_rs && maturin develop --release && cd ..
+python examples/guandan_search_train.py --run-name v5 --teacher models/v4/best.pt \
+  --benchmark models/v4/best.pt --minutes 150
+```
+This follows the AlphaZero idea (search improves the network, which improves the search), with a change
+for hidden cards:
+1. All seats play with the current network.
+2. At sampled decisions, several moves are each tried in the *real* deal, played on for a few decisions, then
+   scored by a value network that sees all four hands. That network exists only during training.
+3. The playing network, which sees only its own cards, shifts probability towards the better moves.
+
+Averaged over many deals, step 3 weights the hidden hands correctly, so the agent does not learn to rely on
+cards it cannot see. Regressing on the look-ahead values instead (`--objective q`) gave no gain in short tests:
+good moves differ by less than the noise.
+
+Checkpoints from both trainers work everywhere (`guandan_eval.py`, `guandan_play.py`, `guandan_insights.py`).
+
 ## Overfitting warning
 All ~40 decisions in a hand share one target, so the network can memorise hands instead
 of learning values. With 1.5 updates per sample, a 4-iteration window and lr 3e-4, play
