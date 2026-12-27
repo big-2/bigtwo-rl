@@ -20,6 +20,7 @@ pub struct Lookahead {
     pub depth: u32, // decisions played before asking the value network; u32::MAX = play to the end
     pub repeats: usize, // training: rollouts per action; play: sampled worlds
     pub tau: f32,   // softmax temperature inside rollouts, in units of the target
+    pub prior: f32, // play: weight on the network's own score when picking a searched move
 }
 
 /// Legal moves and Q-values for a set of positions.
@@ -268,7 +269,10 @@ fn decide(player: &Player, hands: &[&Hand], scored: &Scored, rng: &mut Rng) -> V
     let mut at = 0;
     for (n, cand) in plan.iter().enumerate() {
         let sign = if hands[n].current & 1 == 0 { 1.0 } else { -1.0 };
-        let mut total = vec![0.0; cand.len()];
+        let own = &scored.q[scored.range(n)];
+        // The simulations are noisy, so they only overrule the network when they disagree clearly.
+        let weight = look.prior * look.repeats as f32;
+        let mut total: Vec<f32> = cand.iter().map(|&a| weight * own[a]).collect();
         for w in values[at..at + cand.len() * look.repeats].chunks(cand.len()) {
             total.iter_mut().zip(w).for_each(|(t, v)| *t += v * sign);
         }

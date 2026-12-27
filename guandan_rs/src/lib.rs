@@ -196,7 +196,7 @@ fn self_play<'py>(
     if chunk == 0 {
         return Err(bad("chunk must be positive"));
     }
-    let look = Lookahead { top_k, depth: depth.unwrap_or(u32::MAX), repeats, tau: look_tau };
+    let look = Lookahead { top_k, depth: depth.unwrap_or(u32::MAX), repeats, tau: look_tau, prior: 0.0 };
     let opts = SelfPlay { look, extra, label_prob, value_prob, tau, eps, tribute };
     let parts = py.detach(|| {
         parallel(games, chunk, threads, |j, n| sim::self_play(nets.view(), n, opts, &mut seeded(seed, j)))
@@ -228,13 +228,15 @@ fn self_play<'py>(
     Ok(d)
 }
 
-type SearchArgs = (usize, usize, Option<u32>, f32); // (candidates, worlds, depth, temperature)
+type SearchArgs = (usize, usize, Option<u32>, f32, f32); // (candidates, worlds, depth, temperature, prior weight)
 
 fn player(nets: &PyNets, search: Option<SearchArgs>) -> PyResult<Player<'_>> {
     if search.is_some_and(|s| s.0 == 0 || s.1 == 0) {
         return Err(bad("search needs at least one candidate and one world"));
     }
-    let look = |(top_k, repeats, depth, tau): SearchArgs| Lookahead { top_k, repeats, depth: depth.unwrap_or(u32::MAX), tau };
+    let look = |(top_k, repeats, depth, tau, prior): SearchArgs| {
+        Lookahead { top_k, repeats, depth: depth.unwrap_or(u32::MAX), tau, prior }
+    };
     Ok(Player { nets: nets.view(), search: search.map(look) })
 }
 
