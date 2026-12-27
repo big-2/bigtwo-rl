@@ -1,5 +1,8 @@
 # Training + Evaluation Runbook
 
+> Covers PPO training only. The strongest bots now come from search: see
+> [strategy_and_creativity.md](strategy_and_creativity.md) and the [playbook](hidden_information_playbook.md).
+
 This is the minimal, current-state guide for reproducing training and evaluation.
 
 ## Current Stack
