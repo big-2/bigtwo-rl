@@ -79,6 +79,34 @@ Averaged over many deals, step 3 weights the hidden hands correctly, so the agen
 cards it cannot see. Regressing on the look-ahead values instead (`--objective q`) gave no gain in short tests:
 good moves differ by less than the noise.
 
+### Results
+v5 trained for about 3.7 hours on 4 CPU cores (1.9 million hands), starting from a copy of v4. On fresh deals:
+
+| Opponent | Hands won | Levels per hand |
+|---|---|---|
+| v4 | 60.2% | +0.64 |
+| v3 | 66.5% | +0.97 |
+| v2 | 73.2% | +1.32 |
+| heuristic | 82.8% | +1.89 |
+| greedy | 98.6% | +2.83 |
+
+Gains were slowing but had not stopped. `docs/guandan_strategy.md` still describes v4.
+
+### Search during play
+`engine.evaluate(..., search_a=(candidates, worlds, depth, temperature, prior))` deals the unseen cards at random
+`worlds` times, tries the top moves in each, and picks the best `average result + prior * network score`.
+The prior is essential: with `prior=0`, simulation noise makes play much worse (-0.62 levels per hand).
+v5 with search against v5 without, 3,000 hands each (+-0.025):
+
+| Setting | Levels per hand |
+|---|---|
+| (4, 16, 0, 0, 0.1) | +0.02 |
+| (4, 64, 0, 0, 0.1) | +0.02 |
+| (4, 16, 2, 0, 0.1) | +0.05 |
+| (4, 16, 4, 0, 0.1) | +0.13 |
+
+Only `evaluate` supports this so far; `guandan_play.py` uses the network alone.
+
 Checkpoints from both trainers work everywhere (`guandan_eval.py`, `guandan_play.py`, `guandan_insights.py`).
 
 ## Overfitting warning
