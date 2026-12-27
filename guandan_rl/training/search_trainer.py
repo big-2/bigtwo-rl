@@ -4,12 +4,12 @@ AlphaZero improves a network by searching from each position and training on wha
 search found. Plain tree search is unsound here, because it would let players act on cards
 they cannot see. Instead:
 
-1. all four seats play with the current Q-network;
+1. all four seats play with the current playing network;
 2. at sampled decisions the best few moves (plus a random one) are each tried in the *real*
    deal, played on for ``depth`` decisions by the current network, and then scored by a value
    network that sees every hand (used only in training);
-3. the Q-network, which sees only its own cards, is regressed on those scores. Averaged over
-   deals this weights hidden hands correctly, without estimating beliefs.
+3. the playing network, which sees only its own cards, shifts probability towards the moves that
+   scored better. Averaged over deals this weights hidden hands correctly, without estimating beliefs.
 
 Compared with learning from final results alone, each decision gets several labels instead of
 one, and moves are compared on the same deal, so card luck cancels.
@@ -61,18 +61,21 @@ class SearchConfig:
     top_k: int = 4
     extra: int = 1
     depth: int = 8  # negative = play every look-ahead to the end
-    tau: float = 0.02  # softmax temperature of self-play and look-ahead (target units, 1 = 3 levels)
+    tau: float = 0.02  # softmax temperature applied to Q-values (1 = 3 levels); logits are used as they are
     eps: float = 0.01
     replay_iterations: int = 12
     passes: float = 1.5  # times each sample is used, in expectation
     value_passes: float = 1.5
     batch_size: int = 1024
-    advantage_weight: float = 4.0
+    objective: str = "policy"  # "policy": improve move probabilities; "q": regress on look-ahead values
+    entropy: float = 0.01  # "policy": value (1 = 3 levels) traded for one nat of randomness
+    kl_weight: float = 0.02  # "policy": cost of moving away from the policy that made the data
+    advantage_weight: float = 4.0  # "q": weight on differences between moves
     learning_rate: float = 3e-4
     final_lr_fraction: float = 0.05
     ema_decay: float = 0.995
     eval_every_minutes: float = 5.0
-    eval_deals: int = 2000
+    eval_deals: int = 10_000
     seed: int = 0
 
 
@@ -103,6 +106,27 @@ def q_loss(q: torch.Tensor, target: torch.Tensor, index: torch.Tensor, states: i
     return mean.square().mean() + weight * (error - mean[index]).square().mean()
 
 
+def policy_loss(
+    logits: torch.Tensor, old: torch.Tensor, target: torch.Tensor, index: torch.Tensor, states: int,
+    entropy: float, kl_weight: float,
+) -> torch.Tensor:
+    """Raise the expected look-ahead value over each state's candidate moves.
+
+    The loss is linear in the noisy ``target``, so its gradient is unbiased however noisy the
+    look-ahead is and whatever cards were hidden.
+    """
+    def log_softmax(x: torch.Tensor) -> torch.Tensor:
+        top = torch.full((states,), -torch.inf).scatter_reduce_(0, index, x.detach(), "amax")
+        x = x - top[index]
+        return x - torch.zeros(states).index_add_(0, index, x.exp()).log()[index]
+
+    log_p, log_old = log_softmax(logits), log_softmax(old)
+    p, p_old = log_p.exp(), log_old.exp()
+    baseline = torch.zeros(states).index_add_(0, index, p_old * target)
+    value = p * (target - baseline[index])
+    return (-value + entropy * p * log_p + kl_weight * p_old * (log_old - log_p)).sum() / states
+
+
 class Window:
     """Recent iterations of samples. ``rows`` arrays have one row per state; actions are grouped by state."""
 
@@ -114,7 +138,7 @@ class Window:
         """Store one iteration and return its number of states."""
         ends = np.cumsum(np.bincount(data["index"], minlength=len(data["states"])))
         self.parts.append({
-            "states": data["states"], "actions": data["actions"], "targets": data[target],
+            "states": data["states"], "actions": data["actions"], "targets": data[target], "old": data["q"],
             "ends": ends, "full": data["full"], "outcomes": data["outcomes"],
         })
         self.parts = self.parts[-self.size :]
@@ -123,19 +147,20 @@ class Window:
     def policy_batch(self, rng: np.random.Generator, n: int) -> tuple[torch.Tensor, ...]:
         """Sample ``n`` states with all their labelled actions, with suits relabelled at random."""
         sizes = np.array([len(p["ends"]) for p in self.parts])
-        out: list[list[np.ndarray]] = [[], [], [], []]
+        out: list[list[np.ndarray]] = [[], [], [], [], []]
         for part, k in zip(self.parts, rng.multinomial(n, sizes / sizes.sum()), strict=True):
             rows = rng.integers(len(part["ends"]), size=k)
             stop = part["ends"][rows]
             counts = stop - np.where(rows > 0, part["ends"][rows - 1], 0)
             offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
             picks = np.repeat(stop - counts, counts) + offsets
-            for store, x in zip(out, (part["states"][rows], part["actions"][picks], part["targets"][picks], counts)):
+            columns = part["states"][rows], part["actions"][picks], part["targets"][picks], part["old"][picks], counts
+            for store, x in zip(out, columns, strict=True):
                 store.append(x)
-        states, actions, targets, counts = (torch.from_numpy(np.concatenate(x)) for x in out)
+        states, actions, targets, old, counts = (torch.from_numpy(np.concatenate(x)) for x in out)
         state_order, action_order = SUIT_PERMUTATIONS[rng.integers(len(SUIT_PERMUTATIONS))]
         return (
-            states[:, torch.from_numpy(state_order)], actions[:, torch.from_numpy(action_order)], targets,
+            states[:, torch.from_numpy(state_order)], actions[:, torch.from_numpy(action_order)], targets, old,
             torch.repeat_interleave(torch.arange(n), counts),
         )
 
@@ -195,14 +220,21 @@ class SearchTrainer:
                 list(self.averages[which].parameters()), list(self.nets[which].parameters()), 1 - self.config.ema_decay
             )
 
-    def update(self, window: Window, new_states: int, new_values: int) -> dict[str, float]:
+    def loss(self, q, old, targets, index, states: int, objective: str) -> torch.Tensor:  # noqa: ANN001
+        """Loss of the playing network."""
+        cfg = self.config
+        if objective == "policy":
+            return policy_loss(q, old, targets, index, states, cfg.entropy, cfg.kl_weight)
+        return q_loss(q, targets, index, states, cfg.advantage_weight)
+
+    def update(self, window: Window, new_states: int, new_values: int, objective: str) -> dict[str, float]:
         """Train both networks in proportion to the new data; return mean losses."""
         cfg, losses = self.config, {"q_loss": [], "value_loss": []}
         for _ in range(max(1, round(new_states * cfg.passes / cfg.batch_size))):
-            states, actions, targets, index = window.policy_batch(self.rng, cfg.batch_size)
+            states, actions, targets, old, index = window.policy_batch(self.rng, cfg.batch_size)
             with torch.autocast("cpu", torch.bfloat16):
                 q = self.policy(states, actions, index)
-            loss = q_loss(q.float(), targets, index, len(states), cfg.advantage_weight)
+            loss = self.loss(q.float(), old, targets, index, len(states), objective)
             self._step(0, loss)
             losses["q_loss"].append(loss.item())
         for _ in range(round(new_values * cfg.value_passes / cfg.batch_size)):
@@ -225,17 +257,18 @@ class SearchTrainer:
         if len(data["targets"]):
             index = torch.from_numpy(data["index"])
             q, target = torch.from_numpy(data["q"]), torch.from_numpy(data["targets"])
-            loss = q_loss(q, target, index, len(data["states"]), self.config.advantage_weight)
+            loss = self.loss(q, q, target, index, len(data["states"]), self.config.objective)
             out["fresh_q_loss"] = loss.item()
         return out
 
     def generate(self, nets, **overrides) -> dict[str, np.ndarray]:
         """Run one iteration of self-play in the engine."""
         cfg = self.config
+        tau = 1.0 if cfg.objective == "policy" else cfg.tau
         settings = {
             "threads": cfg.threads, "top_k": cfg.top_k, "extra": cfg.extra, "label_prob": cfg.label_prob,
-            "depth": None if cfg.depth < 0 else cfg.depth, "value_prob": cfg.value_prob, "tau": cfg.tau,
-            "look_tau": cfg.tau, "eps": cfg.eps, **overrides,
+            "depth": None if cfg.depth < 0 else cfg.depth, "value_prob": cfg.value_prob, "tau": tau,
+            "look_tau": tau, "eps": cfg.eps, **overrides,
         }
         return engine.self_play(nets, cfg.hands_per_iteration, int(self.rng.integers(2**62)), **settings)
 
@@ -245,8 +278,13 @@ class SearchTrainer:
         teacher = to_engine(DMCAgent.load(cfg.teacher).net)
         window = Window(cfg.replay_iterations)
         while time.time() - start < cfg.teacher_minutes * 60:
-            data = self.generate(teacher, repeats=0, top_k=12, extra=4, label_prob=0.5, eps=0.05)
-            losses = self.update(window, window.add(data, "q"), len(data["full"]))
+            data = self.generate(teacher, repeats=0, tau=cfg.tau, top_k=12, extra=4, label_prob=0.5, eps=0.05)
+            losses = self.update(window, window.add(data, "q"), len(data["full"]), "q")
+        if cfg.objective == "policy":  # turn values into logits: softmax(q / tau)
+            with torch.no_grad():
+                for net in (self.nets[0], self.averages[0]):
+                    net.head[-1].weight /= cfg.tau
+                    net.head[-1].bias /= cfg.tau
         print("imitated teacher:", {k: round(v, 4) for k, v in {**losses, **self.fresh_losses(data)}.items()}, flush=True)
 
     def evaluate(self) -> dict[str, float]:
@@ -277,7 +315,7 @@ class SearchTrainer:
             clock["play"] += time.time() - tick
             tick = time.time()
             fresh = self.fresh_losses(data)
-            losses = self.update(window, window.add(data, "targets"), len(data["full"]))
+            losses = self.update(window, window.add(data, "targets"), len(data["full"]), cfg.objective)
             clock["learn"] += time.time() - tick
             hands += cfg.hands_per_iteration
             labels += len(data["targets"])
