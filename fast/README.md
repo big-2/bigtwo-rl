@@ -31,7 +31,7 @@ One hero against three `b512_30.net`; 25% is break-even.
 Pass information clearly improves win prediction (held-out loss 0.4224 vs 0.4244) but not the choice of move. The last
 three rows come from `screen_variants.sh`.
 
-Work in progress: experiment code, not yet served by `bigtwo-bot-svc`.
+`b512_30.net` is served as Expert (`strategist_v2`) by `bigtwo-bot-svc`. "Strategist" below is the older search bot, `strategist_v1`.
 
 | One player vs three | Strategist | rule | basic |
 |---|---|---|---|
