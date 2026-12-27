@@ -51,3 +51,11 @@ Training writes `best.pt`, `latest.pt`, `config.json` and `metrics.json` to `mod
 Baselines: `random` < `greedy` (weakest legal move, ignores teams) < `heuristic` (team-aware).
 Hand results use duplicate deals: each deal is played twice with teams swapped, so
 card luck largely cancels. `avg_levels` is levels won per hand, from -3 to +3.
+
+## Overfitting warning
+All ~40 decisions in a hand share one target, so the network can memorise hands instead
+of learning values. With 1.5 updates per sample, a 4-iteration window and lr 3e-4, play
+stopped improving after about a minute. Watch `loss` against `fresh_loss` (loss on hands
+not yet trained on): they should stay close. The defaults use a larger window, fewer
+updates, a lower learning rate, suit-swap augmentation (D/C/S are interchangeable) and
+averaged weights.

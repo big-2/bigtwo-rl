@@ -5,6 +5,7 @@ reward of the acting player's *team*, so cooperation (passing to partner,
 feeding them, sacrificing bombs) is learned without shaping rewards.
 """
 
+import copy
 import json
 import multiprocessing as mp
 import time
@@ -16,7 +17,7 @@ import torch
 
 from ..agents.dmc import DMCAgent, QNetwork, greedy_choices
 from ..agents.scripted import GreedyAgent, HeuristicAgent, RandomAgent
-from ..core.features import encode_actions, encode_state
+from ..core.features import SUIT_PERMUTATIONS, encode_actions, encode_state
 from ..core.game import team_of
 from ..core.match import GuandanMatch, Score
 from .evaluate import evaluate_hands
@@ -37,10 +38,13 @@ class TrainConfig:
     envs_per_worker: int = 32
     decisions_per_worker: int = 6000  # per iteration
     hidden: int = 512
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4
     batch_size: int = 1024
-    replay_iterations: int = 4  # iterations of data kept for replay
-    updates_per_sample: float = 1.5
+    # Every decision in a hand shares one target, so reusing data heavily makes the
+    # network memorise hands. Compare "loss" with "fresh_loss" in the metrics.
+    replay_iterations: int = 20  # iterations of data kept for replay
+    updates_per_sample: float = 1.0
+    ema_decay: float = 0.99  # averaged weights are used for play, evaluation and checkpoints
     epsilon_start: float = 0.1
     epsilon_end: float = 0.01
     eval_every_minutes: float = 5.0
@@ -133,6 +137,7 @@ class Trainer:
         self.device = torch.device(device)
         self.net = DMCAgent.load(config.init_from).net if config.init_from else QNetwork(config.hidden)
         self.net.to(self.device)
+        self.average = copy.deepcopy(self.net).eval()
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=config.learning_rate)
         self.rng = np.random.default_rng(config.seed)
         self.replay: list[Batch] = []
@@ -143,9 +148,16 @@ class Trainer:
     def save(self, name: str) -> Path:
         """Write a checkpoint loadable by ``DMCAgent.load``."""
         path = self.run_dir / f"{name}.pt"
-        model = {k: v.cpu() for k, v in self.net.state_dict().items()}
+        model = {k: v.cpu() for k, v in self.average.state_dict().items()}
         torch.save({"model": model, "hidden": self.net.hidden}, path)
         return path
+
+    @torch.no_grad()
+    def fresh_loss(self, batch: Batch, limit: int = 8192) -> float:
+        """Loss on hands not yet trained on; well above the training loss means overfitting."""
+        idx = self.rng.integers(len(batch[2]), size=min(limit, len(batch[2])))
+        states, actions, targets = (torch.from_numpy(x[idx]).to(self.device) for x in batch)
+        return torch.nn.functional.mse_loss(self.average(states, actions), targets).item()
 
     def update(self, new_samples: int) -> float:
         """Run gradient steps on the replay window and return the mean loss."""
@@ -158,21 +170,26 @@ class Trainer:
             for batch, n in zip(self.replay, self.rng.multinomial(cfg.batch_size, sizes / sizes.sum()), strict=True):
                 idx = self.rng.integers(len(batch[2]), size=n)
                 parts.append(tuple(x[idx] for x in batch))
+            state_order, action_order = SUIT_PERMUTATIONS[self.rng.integers(len(SUIT_PERMUTATIONS))]
             states, actions, targets = (
                 torch.from_numpy(np.concatenate(x)).to(self.device) for x in zip(*parts, strict=True)
             )
+            states, actions = states[:, state_order], actions[:, action_order]
             loss = torch.nn.functional.mse_loss(self.net(states, actions), targets)
             self.optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.net.parameters(), 10.0)
             self.optimizer.step()
             losses.append(loss.item())
+            with torch.no_grad():
+                for average, current in zip(self.average.parameters(), self.net.parameters(), strict=True):
+                    average.lerp_(current, 1 - cfg.ema_decay)
         self.net.eval()
         return float(np.mean(losses))
 
     def evaluate(self) -> dict[str, dict[str, float]]:
         """Evaluate against each scripted baseline on fixed deals."""
-        agent = DMCAgent(self.net)
+        agent = DMCAgent(self.average)
         opponents = (RandomAgent(self.config.seed), GreedyAgent(), HeuristicAgent())
         # Fixed evaluation seed so checkpoints are compared on the same cards.
         return {o.name: evaluate_hands(agent, o, self.config.eval_deals, seed=10_000) for o in opponents}
@@ -197,12 +214,13 @@ class Trainer:
             while True:
                 progress = min(1.0, (time.time() - start) / (cfg.minutes * 60))
                 epsilon = cfg.epsilon_start + (cfg.epsilon_end - cfg.epsilon_start) * min(1.0, 2 * progress)
-                weights = {k: v.cpu().numpy() for k, v in self.net.state_dict().items()}
+                weights = {k: v.cpu().numpy() for k, v in self.average.state_dict().items()}
                 for _, conn in workers:
                     conn.send((weights, cfg.decisions_per_worker, epsilon))
                 results = [conn.recv() for _, conn in workers]
                 fresh = tuple(np.concatenate(x) for x in zip(*(r[0] for r in results), strict=True))
                 new = len(fresh[2])
+                fresh_loss = self.fresh_loss(fresh)
                 self.replay = [*self.replay, fresh][-cfg.replay_iterations :]
                 hands += sum(r[1] for r in results)
                 samples += new
@@ -215,14 +233,15 @@ class Trainer:
                     results = self.evaluate()
                     row = {
                         "minutes": round((last_eval - start) / 60, 1), "iteration": iteration, "hands": hands,
-                        "decisions": samples, "loss": round(loss, 4), "eval": results,
+                        "decisions": samples, "loss": round(loss, 4), "fresh_loss": round(fresh_loss, 4),
+                        "eval": results,
                     }
                     self.history.append(row)
                     (self.run_dir / "metrics.json").write_text(json.dumps(self.history, indent=2))
                     summary = "  ".join(
                         f"{k}: win {r['win_rate']:.3f} lvl {r['avg_levels']:+.2f}" for k, r in results.items()
                     )
-                    print(f"[{row['minutes']:6.1f}m] hands {hands:,} loss {loss:.4f} | {summary}", flush=True)
+                    print(f"[{row['minutes']:6.1f}m] hands {hands:,} loss {loss:.3f} fresh {fresh_loss:.3f} | {summary}", flush=True)
                     self.save("latest")
                     if results["heuristic"]["avg_levels"] > best:
                         best = results["heuristic"]["avg_levels"]

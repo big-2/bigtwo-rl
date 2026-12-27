@@ -7,7 +7,7 @@ import torch
 from guandan_rl.agents import DMCAgent, GreedyAgent, HeuristicAgent, QNetwork, RandomAgent
 from guandan_rl.core import GuandanMatch, Score
 from guandan_rl.core.cards import ACE
-from guandan_rl.core.features import ACTION_DIM, STATE_DIM, STATE_SLICES, encode_actions, encode_state
+from guandan_rl.core.features import ACTION_DIM, STATE_DIM, STATE_SLICES, SUIT_PERMUTATIONS, encode_actions, encode_state
 from guandan_rl.training import LevelReward, MatchEquityReward, TrainConfig, Trainer, evaluate_hands, evaluate_matches
 from guandan_rl.training.rewards import match_equity
 from guandan_rl.training.trainer import SelfPlay
@@ -44,6 +44,23 @@ def test_state_does_not_leak_hidden_hands():
         game.hands[others] = 0
         assert (encode_state(game, score) == before).all()
         game.hands[:] = saved
+
+
+def test_suit_permutation_matches_relabelled_game():
+    suits = (1, 0, 2, 3)  # swap diamonds and clubs
+    order = [r * 4 + s for r in range(13) for s in suits] + [52, 53]
+    state_order, action_order = SUIT_PERMUTATIONS[2]
+    assert list(state_order[:54]) == order
+    for game, score in _random_states(2):
+        state, actions = encode_state(game, score), encode_actions(game, game.legal_moves())
+        saved = (game.hands, game.played, game.known, game.last_move, game.recent)
+        relabel = lambda m: m and m._replace(cards=tuple(order.index(c) for c in m.cards))  # noqa: E731
+        moves = [relabel(m) for m in game.legal_moves()]
+        game.hands, game.played, game.known = (x[:, order] for x in saved[:3])
+        game.last_move, game.recent = relabel(game.last_move), [relabel(m) for m in game.recent]
+        assert (encode_state(game, score) == state[state_order]).all()
+        assert (encode_actions(game, moves) == actions[:, action_order]).all()
+        game.hands, game.played, game.known, game.last_move, game.recent = saved
 
 
 @pytest.mark.parametrize("reward", [LevelReward(), MatchEquityReward()])
@@ -91,6 +108,6 @@ def test_training_smoke_and_checkpoint_roundtrip(tmp_path):
     )
     trainer = Trainer(config)
     agent = DMCAgent.load(trainer.train())
-    for a, b in zip(agent.net.state_dict().values(), trainer.net.state_dict().values(), strict=True):
+    for a, b in zip(agent.net.state_dict().values(), trainer.average.state_dict().values(), strict=True):
         assert torch.equal(a, b)
     assert (tmp_path / "guandan" / "metrics.json").exists()

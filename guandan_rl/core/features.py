@@ -6,10 +6,11 @@ Seats are relative to the acting player: 1 = next opponent, 2 = partner,
 """
 
 from functools import lru_cache
+from itertools import permutations
 
 import numpy as np
 
-from .cards import NUM_KEYS, NUM_TYPES, strength, wild_card
+from .cards import HEARTS, NUM_KEYS, NUM_TYPES, strength, wild_card
 from .game import GuandanHand, team_of
 from .match import Score
 from .moves import NUM_KINDS, PASS, Move, bomb_tier
@@ -150,3 +151,26 @@ def encode_state(game: GuandanHand, score: Score | None = None) -> np.ndarray:
     out[s["ace_failures"] + min(score.ace_failures[mine], 2)] = 1
     out[s["ace_failures"] + 3 + min(score.ace_failures[1 - mine], 2)] = 1
     return out
+
+
+def _suit_index(slices: dict[str, slice], size: int, card_blocks: tuple[str, ...], suits: tuple[int, ...]) -> np.ndarray:
+    """Column order that relabels suits in every 54-card block."""
+    index = np.arange(size)
+    cards = np.arange(NUM_TYPES)
+    cards[:52] = [rank * 4 + suit for rank in range(13) for suit in suits]
+    for name in card_blocks:
+        for start in range(slices[name].start, slices[name].stop, NUM_TYPES):
+            index[start : start + NUM_TYPES] = start + cards
+    return index
+
+
+_STATE_CARD_BLOCKS = ("own_cards", "unseen_cards", "to_beat_cards", "recent_cards", "played_cards", "known_cards")
+# Hearts are special (the wild), but the other three suits are interchangeable.
+SUIT_PERMUTATIONS = [
+    (
+        _suit_index(STATE_SLICES, STATE_DIM, _STATE_CARD_BLOCKS, suits),
+        _suit_index(ACTION_SLICES, ACTION_DIM, ("cards",), suits),
+    )
+    for suits in permutations(range(4))
+    if suits[HEARTS] == HEARTS
+]
