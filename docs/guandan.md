@@ -1,0 +1,53 @@
+# Guandan (掼蛋) RL
+
+`guandan_rl` is a sibling of `bigtwo_rl`: its own rules engine, agents and trainer.
+
+## Why it differs from the Big Two stack
+| | Big Two | Guandan |
+|---|---|---|
+| Algorithm | Maskable PPO, 1,365 fixed actions | Deep Monte Carlo: Q(state, action) over the legal moves |
+| Reward | individual, cards left | **team**: both partners get the same return |
+| Unit of play | independent games | hands linked by levels and tribute |
+
+27 cards plus two wilds make a fixed action list impractical, so each legal move is
+encoded as features and scored. This is the approach of the published DanZero agents.
+
+## Rules implemented
+- Order: 2..A < level card < small joker < big joker. In straights, tubes and plates
+  the level card keeps its natural rank; ace is high or low, no wrap-around.
+- Bombs: 4 < 5 < straight flush < 6 < ... < 10 < four jokers. Wilds cannot be jokers.
+- A full house may use a pair of jokers as its pair.
+- If a player goes out and nobody beats the play, their partner leads.
+- The hand ends when three players, or both partners of one team, are out.
+- Upgrades: 3 / 2 / 1 levels for partner finishing 2nd / 3rd / 4th. A cannot be skipped.
+- Winning: declare at A and finish 1st+2nd or 1st+3rd. Three failures at A drop the
+  team to 2 (`ace_failure_limit=None` disables this).
+- Tribute: highest non-wild card; return a card of rank 10 or lower. On a double down
+  the higher card goes to 1st place and its giver leads; ties favour the player after 1st.
+- Anti-tribute: the paying player (or the two payers together) hold both big jokers.
+  In a single tribute, a big joker held by the payer's partner does not count.
+
+Regional rules differ, mostly on ties, anti-tribute and A. Those live in `core/match.py`.
+
+Tribute and return cards use fixed rules, not learning (`Agent.choose_return` can be overridden).
+
+## Rewards (`--reward`)
+- `levels` (default): +-1/3, 2/3, 1 for winning or losing by 1, 2, 3 levels.
+- `equity`: change in match-win probability from the current score, between evenly
+  matched teams. It knows that 1st+4th is a failure at A. The assumed 1/2/3-level
+  split is `DEFAULT_GAIN_PROBS` in `training/rewards.py`.
+
+There is no shaping. Teamwork has to come from the shared return.
+
+## Usage
+```bash
+python examples/guandan_train.py --run-name v1 --minutes 60
+python examples/guandan_eval.py models/v1/best.pt heuristic
+python examples/guandan_play.py --partner models/v1/best.pt --opponents models/v1/best.pt
+```
+Training writes `best.pt`, `latest.pt`, `config.json` and `metrics.json` to `models/<run>/`.
+
+## Evaluation
+Baselines: `random` < `greedy` (weakest legal move, ignores teams) < `heuristic` (team-aware).
+Hand results use duplicate deals: each deal is played twice with teams swapped, so
+card luck largely cancels. `avg_levels` is levels won per hand, from -3 to +3.

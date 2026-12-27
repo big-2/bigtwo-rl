@@ -47,7 +47,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["bigtwo_rl*"]
+include = ["bigtwo_rl*", "guandan_rl*"]
 exclude = ["tests*", "examples*"]
 
 [tool.black]
