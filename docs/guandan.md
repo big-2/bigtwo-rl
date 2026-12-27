@@ -37,12 +37,17 @@ Tribute and return cards use fixed rules, not learning (`Agent.choose_return` ca
   matched teams. It knows that 1st+4th is a failure at A. The assumed 1/2/3-level
   split is `DEFAULT_GAIN_PROBS` in `training/rewards.py`.
 
+`--mode hands` (default) trains on independent hands at random levels, half of them after a
+tribute exchange. `--mode matches` plays whole matches with score context; use it with `equity`.
+
 There is no shaping. Teamwork has to come from the shared return.
 
 ## Usage
 ```bash
 python examples/guandan_train.py --run-name v1 --minutes 60
 python examples/guandan_eval.py models/v1/best.pt heuristic
+python examples/guandan_train.py --run-name v2 --init-from models/v1/best.pt --benchmark models/v1/best.pt
+python examples/guandan_insights.py models/v2/best.pt --hands 8000 --out insights.json
 python examples/guandan_play.py --partner models/v1/best.pt --opponents models/v1/best.pt
 ```
 Training writes `best.pt`, `latest.pt`, `config.json` and `metrics.json` to `models/<run>/`.

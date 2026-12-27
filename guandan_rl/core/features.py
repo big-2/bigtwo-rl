@@ -153,7 +153,9 @@ def encode_state(game: GuandanHand, score: Score | None = None) -> np.ndarray:
     return out
 
 
-def _suit_index(slices: dict[str, slice], size: int, card_blocks: tuple[str, ...], suits: tuple[int, ...]) -> np.ndarray:
+def _suit_index(
+    slices: dict[str, slice], size: int, card_blocks: tuple[str, ...], suits: tuple[int, ...]
+) -> np.ndarray:
     """Column order that relabels suits in every 54-card block."""
     index = np.arange(size)
     cards = np.arange(NUM_TYPES)

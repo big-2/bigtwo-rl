@@ -32,6 +32,7 @@ class TrainConfig:
 
     run_name: str = "guandan"
     save_dir: str = "models"
+    mode: str = "hands"  # "hands": independent hands; "matches": full matches with score context
     reward: str = "levels"  # "levels" or "equity"
     minutes: float = 60.0
     workers: int = 4
@@ -52,20 +53,30 @@ class TrainConfig:
     seed: int = 0
     device: str = "auto"
     init_from: str | None = None
+    benchmark: str | None = None  # checkpoint to evaluate against; also selects best.pt
+    final_lr_fraction: float = 0.1  # learning rate decays linearly to this fraction
 
 
 class SelfPlay:
     """Plays many matches in parallel and returns finished-hand training samples."""
 
-    def __init__(self, net: QNetwork, n_envs: int, reward: str, seed):
+    def __init__(self, net: QNetwork, n_envs: int, reward: str, seed, mode: str = "hands"):
         self.net = net.eval()
         self.rng = np.random.default_rng(seed)
+        self.mode = mode
         self.reward = REWARDS[reward]()
         self.matches = [self._new_match() for _ in range(n_envs)]
         self.pending: list[list[tuple[int, np.ndarray, np.ndarray]]] = [[] for _ in range(n_envs)]
         self.hands_played = 0
 
     def _new_match(self) -> GuandanMatch:
+        if self.mode == "hands":
+            level = int(self.rng.integers(13))
+            match = GuandanMatch(self.rng, Score((level, level)))
+            if self.rng.random() < 0.5:  # half the hands follow a tribute exchange
+                match.previous_order = [int(p) for p in self.rng.permutation(4)]
+            match.start_hand()
+            return match
         # Random starting scores cover all levels evenly; tribute applies from the second hand.
         levels = tuple(int(x) for x in self.rng.integers(13, size=2))
         match = GuandanMatch(self.rng, Score(levels, int(self.rng.integers(2))))
@@ -107,17 +118,17 @@ class SelfPlay:
             returns.append(rewards[team])
         self.pending[i] = []
         self.hands_played += 1
-        if match.winner is None:
+        if self.mode == "matches" and match.winner is None:
             match.start_hand()
         else:
             self.matches[i] = self._new_match()
 
 
-def _worker(conn, hidden: int, n_envs: int, reward: str, seed) -> None:
+def _worker(conn, hidden: int, n_envs: int, reward: str, seed, mode: str) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(0)
     net = QNetwork(hidden)
-    runner = SelfPlay(net, n_envs, reward, seed)
+    runner = SelfPlay(net, n_envs, reward, seed, mode)
     while (task := conn.recv()) is not None:
         weights, decisions, epsilon = task
         net.load_state_dict({k: torch.from_numpy(v) for k, v in weights.items()})
@@ -139,6 +150,9 @@ class Trainer:
         self.net.to(self.device)
         self.average = copy.deepcopy(self.net).eval()
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=config.learning_rate)
+        self.benchmark = DMCAgent.load(config.benchmark, str(self.device)) if config.benchmark else None
+        if self.benchmark:
+            self.benchmark.name = "benchmark"
         self.rng = np.random.default_rng(config.seed)
         self.replay: list[Batch] = []
         self.run_dir = Path(config.save_dir) / config.run_name
@@ -191,18 +205,20 @@ class Trainer:
         """Evaluate against each scripted baseline on fixed deals."""
         agent = DMCAgent(self.average)
         opponents = (RandomAgent(self.config.seed), GreedyAgent(), HeuristicAgent())
+        if self.benchmark:
+            opponents = (*opponents[1:], self.benchmark)
         # Fixed evaluation seed so checkpoints are compared on the same cards.
         return {o.name: evaluate_hands(agent, o, self.config.eval_deals, seed=10_000) for o in opponents}
 
     def train(self) -> Path:
-        """Train for the configured time and return the best checkpoint (by the heuristic opponent)."""
+        """Train for the configured time and return the best checkpoint (by benchmark, else heuristic)."""
         cfg = self.config
         (self.run_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
         ctx = mp.get_context("spawn")
         workers = []
         for w in range(cfg.workers):
             conn, child = ctx.Pipe()
-            args = (child, self.net.hidden, cfg.envs_per_worker, cfg.reward, (cfg.seed, w))
+            args = (child, self.net.hidden, cfg.envs_per_worker, cfg.reward, (cfg.seed, w), cfg.mode)
             process = ctx.Process(target=_worker, args=args, daemon=True)
             process.start()
             child.close()
@@ -214,6 +230,8 @@ class Trainer:
             while True:
                 progress = min(1.0, (time.time() - start) / (cfg.minutes * 60))
                 epsilon = cfg.epsilon_start + (cfg.epsilon_end - cfg.epsilon_start) * min(1.0, 2 * progress)
+                for group in self.optimizer.param_groups:
+                    group["lr"] = cfg.learning_rate * (1 - (1 - cfg.final_lr_fraction) * progress)
                 weights = {k: v.cpu().numpy() for k, v in self.average.state_dict().items()}
                 for _, conn in workers:
                     conn.send((weights, cfg.decisions_per_worker, epsilon))
@@ -241,10 +259,12 @@ class Trainer:
                     summary = "  ".join(
                         f"{k}: win {r['win_rate']:.3f} lvl {r['avg_levels']:+.2f}" for k, r in results.items()
                     )
-                    print(f"[{row['minutes']:6.1f}m] hands {hands:,} loss {loss:.3f} fresh {fresh_loss:.3f} | {summary}", flush=True)
+                    status = f"[{row['minutes']:6.1f}m] hands {hands:,} loss {loss:.3f} fresh {fresh_loss:.3f}"
+                    print(f"{status} | {summary}", flush=True)
                     self.save("latest")
-                    if results["heuristic"]["avg_levels"] > best:
-                        best = results["heuristic"]["avg_levels"]
+                    reference = results["benchmark" if self.benchmark else "heuristic"]["avg_levels"]
+                    if reference > best:
+                        best = reference
                         self.save("best")
                 if finished:
                     return self.run_dir / "best.pt"

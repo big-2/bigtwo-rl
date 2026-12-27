@@ -82,8 +82,9 @@ def test_equity_is_symmetric_and_knows_ace_rules():
     assert failed < 0.1 * passed
 
 
-def test_selfplay_gives_partners_the_same_return():
-    runner = SelfPlay(QNetwork(32), 2, "levels", 0)
+@pytest.mark.parametrize("mode", ["hands", "matches"])
+def test_selfplay_gives_partners_the_same_return(mode):
+    runner = SelfPlay(QNetwork(32), 2, "levels", 0, mode)
     states, actions, returns = runner.collect(300, 0.5)
     assert len(states) == len(actions) == len(returns) >= 300
     assert set(np.round(np.abs(returns) * 3).astype(int)) <= {1, 2, 3}
