@@ -1,7 +1,7 @@
 import numpy as np,torch
 from torch import nn
 F=487; T=torch.from_numpy
-def load(p): return np.fromfile(p,np.uint8).reshape(-1,56)
+def load(p): return np.fromfile(p,np.uint8).reshape(-1,58)
 def bits(a): return np.unpackbits(a,axis=-1,bitorder='little')
 def feats(R):
     n=len(R); B=bits(R[:,:48].reshape(n,6,8))[:,:,:52]; h,t,mine,o=B[:,0],B[:,1],B[:,2],B[:,3:6]

@@ -40,3 +40,25 @@ three rows come from `screen_variants.sh`.
 | Strategist | 25% | 49.9% | 64.4% |
 
 Strategist wins 14.9% against three of the 512-wide networks and 16.1% against three of the 256-wide ones. 25% is break-even; margins are under about 1 point.
+
+## Balanced bot: wins and cards left
+
+Scoring for a series of games: **points = 10 x wins - cards left**. The training reward is the same idea measured against
+the table: `pot / 4 - own cards left + bonus * (won - 1/4)`, where everyone pays their cards left into the pot.
+
+```bash
+python train_money.py 12 24 win12 run/b512_30.net   # win bonus in cards, rounds, tag, starting network
+```
+
+`balanced_12.net` was trained with a bonus of 12. Results per 20 games, 40,000 games per matchup:
+
+| Bot | vs 3 `b512_30`: wins / cards / points | vs 3 rule | vs 3 basic |
+|---|---|---|---|
+| Pure money (bonus 0, stopped after round 6) | 4.0 / 68 / -28 | 7.8 / 43 / +35 | 10.7 / 34 / +73 |
+| Bonus 8 (round 36) | 4.7 / 74 / -26 | 9.6 / 43 / +53 | 12.6 / 31 / +95 |
+| **Bonus 12** (`balanced_12.net`) | 4.8 / 77 / -29 | 9.8 / 44 / +54 | 12.7 / 32 / +95 |
+| Bonus 20 | 4.9 / 80 / -32 | 9.9 / 45 / +54 | 13.0 / 33 / +97 |
+| Win only (`b512_30.net`) | 5.0 / 99 / -49 | 10.4 / 56 / +48 | 13.5 / 38 / +97 |
+
+The arena also prints the share of 50-game sessions in which the hero has the lowest card total: 79.5% for
+`balanced_12.net` against three `b512_30.net`, where 25% is break-even.
