@@ -1,0 +1,3 @@
+# The engine is built on the machine that runs it, so use every instruction it has.
+[build]
+rustflags = ["-C", "target-cpu=native"]

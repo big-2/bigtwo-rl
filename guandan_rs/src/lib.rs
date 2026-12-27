@@ -1,0 +1,274 @@
+//! Python bindings.
+
+mod features;
+mod hand;
+mod moves;
+mod net;
+mod sim;
+
+use hand::{Hand, Rng};
+use moves::{Move, TYPES};
+use net::{PolicyNet, ValueNet, Weights};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use sim::{Lookahead, Nets, Player, Samples, SelfPlay};
+
+fn bad(e: impl ToString) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+fn weights(d: &Bound<PyDict>) -> PyResult<Weights> {
+    let mut out = Weights::new();
+    for (k, v) in d.iter() {
+        let a: PyReadonlyArrayDyn<f32> = v.extract().map_err(|_| bad("weights must be float32 arrays"))?;
+        out.insert(k.extract()?, (a.shape().to_vec(), a.as_slice().map_err(bad)?.to_vec()));
+    }
+    Ok(out)
+}
+
+/// Policy network plus an optional value network, loaded from PyTorch state dicts.
+#[pyclass(name = "Nets", frozen)]
+struct PyNets {
+    policy: PolicyNet,
+    value: Option<ValueNet>,
+}
+
+#[pymethods]
+impl PyNets {
+    #[new]
+    #[pyo3(signature = (policy, value=None))]
+    fn new(policy: &Bound<PyDict>, value: Option<&Bound<PyDict>>) -> PyResult<Self> {
+        let value = value.map(|v| ValueNet::load(&weights(v)?).map_err(bad)).transpose()?;
+        Ok(PyNets { policy: PolicyNet::load(&weights(policy)?).map_err(bad)?, value })
+    }
+}
+
+impl PyNets {
+    fn view(&self) -> Nets<'_> {
+        Nets { policy: &self.policy, value: self.value.as_ref() }
+    }
+}
+
+fn counts(x: &PyReadonlyArray2<u8>) -> PyResult<[moves::Counts; 4]> {
+    if x.shape() != [4, TYPES] {
+        return Err(bad("expected a (4, 54) uint8 array"));
+    }
+    Ok(sim::counts_from(x.as_slice().map_err(bad)?))
+}
+
+/// One hand, for tests and inspection.
+#[pyclass(name = "Hand")]
+struct PyHand(Hand, Vec<Move>);
+
+#[pymethods]
+impl PyHand {
+    #[new]
+    fn new(hands: PyReadonlyArray2<u8>, level: u8, leader: u8, known: PyReadonlyArray2<u8>, declarer: u8) -> PyResult<Self> {
+        if level > 12 || leader > 3 || declarer > 1 {
+            return Err(bad("level, leader or declarer out of range"));
+        }
+        let mut h = PyHand(Hand::new(counts(&hands)?, level, leader, counts(&known)?, declarer), vec![]);
+        h.0.legal(&mut h.1);
+        Ok(h)
+    }
+    /// Legal moves as (kind, key, cards).
+    fn legal(&self) -> Vec<(u8, u8, Vec<u32>)> {
+        self.1.iter().map(|m| (m.kind, m.key, m.cards().iter().map(|&c| c as u32).collect())).collect()
+    }
+    fn step(&mut self, choice: usize) -> PyResult<()> {
+        let m = *self.1.get(choice).ok_or(bad("no such move"))?;
+        self.0.step(&m);
+        self.1.clear();
+        if !self.0.done {
+            self.0.legal(&mut self.1);
+        }
+        Ok(())
+    }
+    #[getter]
+    fn done(&self) -> bool {
+        self.0.done
+    }
+    #[getter]
+    fn current_player(&self) -> u8 {
+        self.0.current
+    }
+    /// Levels won by team 0, once done.
+    fn margin(&self) -> PyResult<i32> {
+        if self.0.done { Ok(self.0.margin()) } else { Err(bad("hand is not finished")) }
+    }
+    fn state<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
+        let (mut s, mut out) = (Default::default(), vec![]);
+        features::state(&self.0, &mut s);
+        features::dense(s.row(0), features::STATE_DIM, &mut out);
+        PyArray1::from_vec(py, out)
+    }
+    fn full_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
+        let (mut s, mut out) = (Default::default(), vec![]);
+        features::full_state(&self.0, &mut s);
+        features::dense(s.row(0), features::FULL_DIM, &mut out);
+        PyArray1::from_vec(py, out)
+    }
+    fn actions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u8>>> {
+        let mut out = vec![];
+        self.1.iter().for_each(|m| features::action_dense(&self.0, m, &mut out));
+        PyArray1::from_vec(py, out).reshape([self.1.len(), features::ACTION_DIM])
+    }
+    /// Q-value of each legal move.
+    fn q(&self, nets: &PyNets) -> Vec<f32> {
+        let mut b = net::Batch::default();
+        features::state(&self.0, &mut b.states);
+        let mut n = [0; 16];
+        features::action_base(&self.0, &mut n, &mut b.bases);
+        self.1.iter().for_each(|m| features::action_delta(&self.0, &n, m, &mut b.deltas));
+        b.sizes.push(self.1.len());
+        nets.policy.forward(&b)
+    }
+    fn value(&self, nets: &PyNets) -> PyResult<f32> {
+        let mut s = Default::default();
+        features::full_state(&self.0, &mut s);
+        Ok(nets.value.as_ref().ok_or(bad("no value network"))?.forward(&s)[0])
+    }
+    /// The four hands after redealing what `viewer` cannot see.
+    fn resampled<'py>(&self, py: Python<'py>, viewer: usize, seed: u64) -> PyResult<Bound<'py, PyArray2<u8>>> {
+        let mut h = self.0.clone();
+        h.resample_hidden(viewer, &mut Rng::new(seed));
+        PyArray1::from_vec(py, h.hands.concat()).reshape([4, TYPES])
+    }
+}
+
+/// Deal a hand as the engine does: (hands, level, leader, known).
+#[pyfunction]
+fn deal<'py>(py: Python<'py>, seed: u64, tribute: bool) -> PyResult<(Bound<'py, PyArray2<u8>>, u8, u8, Bound<'py, PyArray2<u8>>)> {
+    let h = Hand::deal(&mut Rng::new(seed), tribute);
+    let grid = |x: [moves::Counts; 4]| PyArray1::from_vec(py, x.concat()).reshape([4, TYPES]);
+    Ok((grid(h.hands)?, h.level, h.current, grid(h.known)?))
+}
+
+/// Exchange tribute in place for a given finishing order: (hands, leader, known).
+#[pyfunction]
+fn tribute<'py>(
+    py: Python<'py>, hands: PyReadonlyArray2<u8>, order: [u8; 4], level: u8,
+) -> PyResult<(Bound<'py, PyArray2<u8>>, u8, Bound<'py, PyArray2<u8>>)> {
+    let (mut h, mut known) = (counts(&hands)?, [[0; TYPES]; 4]);
+    let leader = hand::exchange_tribute(&mut h, &order, level, &mut known);
+    let grid = |x: [moves::Counts; 4]| PyArray1::from_vec(py, x.concat()).reshape([4, TYPES]);
+    Ok((grid(h)?, leader, grid(known)?))
+}
+
+/// Split `total` items into chunks and run them on `threads` threads; results keep chunk order.
+fn parallel<T: Send>(total: usize, chunk: usize, threads: usize, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
+    let jobs = total.div_ceil(chunk);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| loop {
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if j >= jobs {
+                    return;
+                }
+                let r = f(j, chunk.min(total - j * chunk));
+                done.lock().unwrap().push((j, r));
+            });
+        }
+    });
+    let mut out = done.into_inner().unwrap();
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+fn seeded(seed: u64, job: usize) -> Rng {
+    Rng::new(seed.wrapping_mul(0xD1342543DE82EF95).wrapping_add(job as u64 + 1))
+}
+
+/// Self-play with look-ahead labels. `depth=None` plays every look-ahead to the end;
+/// `repeats=0` skips look-ahead and returns only the network's own estimates `q`.
+#[pyfunction]
+#[pyo3(signature = (nets, games, seed, threads=4, chunk=128, top_k=4, extra=1, repeats=1, depth=None, label_prob=0.1,
+                    value_prob=0.1, tau=0.0, look_tau=0.0, eps=0.0, tribute=0.5))]
+#[allow(clippy::too_many_arguments)]
+fn self_play<'py>(
+    py: Python<'py>, nets: &PyNets, games: usize, seed: u64, threads: usize, chunk: usize, top_k: usize, extra: usize,
+    repeats: usize, depth: Option<u32>, label_prob: f32, value_prob: f32, tau: f32, look_tau: f32, eps: f32, tribute: f32,
+) -> PyResult<Bound<'py, PyDict>> {
+    if chunk == 0 {
+        return Err(bad("chunk must be positive"));
+    }
+    let look = Lookahead { top_k, depth: depth.unwrap_or(u32::MAX), repeats, tau: look_tau };
+    let opts = SelfPlay { look, extra, label_prob, value_prob, tau, eps, tribute };
+    let parts = py.detach(|| {
+        parallel(games, chunk, threads, |j, n| sim::self_play(nets.view(), n, opts, &mut seeded(seed, j)))
+    });
+    let mut all = Samples::default();
+    for mut p in parts {
+        let offset = (all.states.len() / features::STATE_DIM) as i64;
+        all.index.extend(p.index.iter().map(|i| i + offset));
+        all.states.append(&mut p.states);
+        all.actions.append(&mut p.actions);
+        all.targets.append(&mut p.targets);
+        all.q.append(&mut p.q);
+        all.full.append(&mut p.full);
+        all.outcomes.append(&mut p.outcomes);
+        all.margins.append(&mut p.margins);
+        all.decisions += p.decisions;
+    }
+    let grid = |x: Vec<u8>, w: usize| { let n = x.len() / w; PyArray1::from_vec(py, x).reshape([n, w]) };
+    let d = PyDict::new(py);
+    d.set_item("states", grid(all.states, features::STATE_DIM)?)?;
+    d.set_item("actions", grid(all.actions, features::ACTION_DIM)?)?;
+    d.set_item("index", PyArray1::from_vec(py, all.index))?;
+    d.set_item("targets", PyArray1::from_vec(py, all.targets))?;
+    d.set_item("q", PyArray1::from_vec(py, all.q))?;
+    d.set_item("full", grid(all.full, features::FULL_DIM)?)?;
+    d.set_item("outcomes", PyArray1::from_vec(py, all.outcomes))?;
+    d.set_item("margins", PyArray1::from_vec(py, all.margins))?;
+    d.set_item("decisions", all.decisions)?;
+    Ok(d)
+}
+
+type SearchArgs = (usize, usize, Option<u32>, f32); // (candidates, worlds, depth, temperature)
+
+fn player(nets: &PyNets, search: Option<SearchArgs>) -> PyResult<Player<'_>> {
+    if search.is_some_and(|s| s.0 == 0 || s.1 == 0) {
+        return Err(bad("search needs at least one candidate and one world"));
+    }
+    let look = |(top_k, repeats, depth, tau): SearchArgs| Lookahead { top_k, repeats, depth: depth.unwrap_or(u32::MAX), tau };
+    Ok(Player { nets: nets.view(), search: search.map(look) })
+}
+
+/// Play every deal twice with teams swapped. Returns levels won by `a`, shape (deals, 2).
+#[pyfunction]
+#[pyo3(signature = (a, b, deals, seed, threads=4, search_a=None, search_b=None, tribute=0.0, chunk=64))]
+#[allow(clippy::too_many_arguments)]
+fn evaluate<'py>(
+    py: Python<'py>, a: &PyNets, b: &PyNets, deals: usize, seed: u64, threads: usize,
+    search_a: Option<SearchArgs>, search_b: Option<SearchArgs>, tribute: f32, chunk: usize,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let (pa, pb) = (player(a, search_a)?, player(b, search_b)?);
+    let parts = py.detach(|| {
+        parallel(deals, chunk.max(1), threads, |j, n| {
+            let mut rng = seeded(seed, j);
+            let mut one: Vec<Hand> = (0..n).map(|_| { let t = rng.unit() < tribute; Hand::deal(&mut rng, t) }).collect();
+            let mut two = one.clone();
+            let x = sim::play([pa, pb], &mut one, &mut rng);
+            let y = sim::play([pb, pa], &mut two, &mut rng);
+            x.into_iter().zip(y).flat_map(|(x, y)| [x, -y]).collect::<Vec<i32>>()
+        })
+    });
+    let all = parts.concat();
+    PyArray1::from_vec(py, all).reshape([deals, 2])
+}
+
+#[pymodule]
+fn guandan_engine(m: &Bound<PyModule>) -> PyResult<()> {
+    m.add_class::<PyNets>()?;
+    m.add_class::<PyHand>()?;
+    m.add_function(wrap_pyfunction!(deal, m)?)?;
+    m.add_function(wrap_pyfunction!(tribute, m)?)?;
+    m.add_function(wrap_pyfunction!(self_play, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate, m)?)?;
+    m.add("FULL_DIM", features::FULL_DIM)?;
+    Ok(())
+}

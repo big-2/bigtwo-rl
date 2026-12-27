@@ -11,6 +11,7 @@ from ..core.game import GuandanHand
 from ..core.match import Score
 from ..core.moves import Move
 from .base import Agent
+from .fast import FastQNetwork
 
 
 class QNetwork(nn.Module):
@@ -59,9 +60,9 @@ class DMCAgent(Agent):
 
     @classmethod
     def load(cls, path: str | Path, device: str = "cpu") -> "DMCAgent":
-        """Load a checkpoint written by the trainer."""
+        """Load a checkpoint written by either trainer."""
         data = torch.load(path, map_location=device, weights_only=True)
-        net = QNetwork(data["hidden"]).to(device)
+        net = (FastQNetwork(**data["fast"]) if "fast" in data else QNetwork(data["hidden"])).to(device)
         net.load_state_dict(data["model"])
         return cls(net)
 
