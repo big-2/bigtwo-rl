@@ -104,6 +104,12 @@ v5 with search against v5 without, 3,000 hands each (+-0.025):
 | (4, 64, 0, 0, 0.1) | +0.02 |
 | (4, 16, 2, 0, 0.1) | +0.05 |
 | (4, 16, 4, 0, 0.1) | +0.13 |
+| (4, 16, 4, 0, 0.06) | +0.12 |
+| (4, 16, 10, 0, 0.1) | +0.15 |
+| (4, 48, 4, 0, 0.06) | +0.05 |
+
+The last two used different deals. Looking 10 decisions ahead costs twice as much as 4 for no clear gain, and
+sampling more worlds did not help.
 
 Only `evaluate` supports this so far; `guandan_play.py` uses the network alone.
 
