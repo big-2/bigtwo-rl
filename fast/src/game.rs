@@ -96,18 +96,25 @@ pub fn legal(h: Cards, last: Cards, first: bool, out: &mut Vec<Cards>) {
         for a in 0..l { for b in a + 1..l { for d in b + 1..l { for e in d + 1..l { for f in e + 1..l { let m = cs[a] | cs[b] | cs[d] | cs[e] | cs[f]; if let Some(k) = key5(m) { push(m, k) } } } } } }
     }
 }
-#[derive(Clone)] pub struct State { pub hands: [Cards; 4], pub played: [Cards; 4], pub turn: usize, pub last: Cards, pub passes: u32, pub first: bool }
+#[derive(Clone)] pub struct State { pub hands: [Cards; 4], pub played: [Cards; 4], pub turn: usize, pub last: Cards, pub passes: u32, pub first: bool,
+    /// Per player: lowest single rank, pair rank and five-card type (0 straight, 1 flush, 2 full house, 3 quads) passed on; 13 = none.
+    pub low: [[u8; 3]; 4] }
 impl State {
     pub fn deal(rng: &mut Rng) -> State {
         let mut d: [u8; 52] = std::array::from_fn(|i| i as u8); for i in (1..52).rev() { d.swap(i, rng.below(i + 1)); }
         let mut hands = [0; 4]; for (i, c) in d.iter().enumerate() { hands[i / 13] |= 1u64 << c; }
         let turn = hands.iter().position(|h| h & 1 == 1).unwrap();
-        State { hands, played: [0; 4], turn, last: 0, passes: 0, first: true }
+        State { hands, played: [0; 4], turn, last: 0, passes: 0, first: true, low: [[13; 3]; 4] }
     }
     /// Returns true if the mover went out.
     #[inline] pub fn play(&mut self, m: Cards) -> bool {
-        if m == 0 { self.passes += 1; if self.passes == 3 { self.last = 0; self.passes = 0; } }
+        if m == 0 { if let Some((k, r)) = pass_kind(self.last) { let x = &mut self.low[self.turn][k]; *x = r.min(*x); } self.passes += 1; if self.passes == 3 { self.last = 0; self.passes = 0; } }
         else { self.hands[self.turn] ^= m; self.played[self.turn] |= m; self.last = m; self.passes = 0; self.first = false; if self.hands[self.turn] == 0 { return true; } }
         self.turn = (self.turn + 1) & 3; false
     }
+}
+
+fn pass_kind(l: Cards) -> Option<(usize, u8)> {
+    let r = (l.trailing_zeros() >> 2) as u8;
+    match n(l) { 1 => Some((0, r)), 2 => Some((1, r)), 5 => Some((2, if ranks(l).count_ones() == 5 { (l & !(SUIT0 << (l.trailing_zeros() & 3)) == 0) as u8 } else { 2 + (0..13).any(|r| n((l >> (4 * r)) & 15) == 4) as u8 })), _ => None }
 }

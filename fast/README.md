@@ -15,6 +15,22 @@ and the table, 2 = sees every hand), `rule`, and `basic` (production Easy/Medium
 
 Use each recorded position about once. Reusing them made a 512-wide network memorise games and play worse (34% vs Strategist).
 
+## What did not improve on `b512_30.net`
+
+One hero against three `b512_30.net`; 25% is break-even.
+
+| Idea | Win rate |
+|---|---|
+| Look ahead to the hero's next turn (`h:<net>:4:32:next:0` and two other settings) | 25.4-25.8% ±1 |
+| Play 3 options to the end, 32 deals | 24.8-25.5% ±1.2 |
+| Play 3 options to the end, 100 deals | 26.9% ±1.7 (best of six tries, very slow) |
+| 26 million more positions, same network | 25.1% ±0.3 |
+| Same, also seeing what opponents passed on | 25.2% ±0.3 |
+| Same, 1024 wide | 25.4% ±0.3 |
+
+Pass information clearly improves win prediction (held-out loss 0.4224 vs 0.4244) but not the choice of move. The last
+three rows come from `screen_variants.sh`.
+
 Work in progress: experiment code, not yet served by `bigtwo-bot-svc`.
 
 | One player vs three | Strategist | rule | basic |
