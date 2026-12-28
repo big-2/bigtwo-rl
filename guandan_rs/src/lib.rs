@@ -1,5 +1,6 @@
 //! Python bindings.
 
+mod endgame;
 mod features;
 mod hand;
 mod moves;
@@ -323,10 +324,139 @@ fn study_play<'py>(
     Ok(d)
 }
 
+/// A small endgame solved exactly. Built from remaining cards that everybody knows, but not who holds them.
+#[pyclass(name = "Endgame")]
+struct PyEndgame {
+    game: endgame::Endgame,
+    strategy: Vec<f64>,
+    proof: Option<endgame::Certificate>,
+    rounds: usize,
+}
+
+type MoveRow = (u8, u8, Vec<u32>, f64, f64, f64); // kind, key, cards, equilibrium share, value, network share
+
+#[pymethods]
+impl PyEndgame {
+    /// `hand` supplies the public state; who holds what in it is ignored.
+    #[new]
+    #[pyo3(signature = (hand, max_nodes=1_000_000))]
+    fn new(hand: &PyHand, max_nodes: usize) -> PyResult<Self> {
+        let game = endgame::Endgame::new(&hand.0, max_nodes)
+            .ok_or(bad("the hand is over, a hand is too big, a straight flush is possible, or the tree is too large"))?;
+        Ok(PyEndgame { game, strategy: vec![], proof: None, rounds: 0 })
+    }
+    /// Solve and return (value for team 0, best gain of each player, floor, ceiling).
+    #[pyo3(signature = (rounds=2000, target=0.001))]
+    fn solve(&mut self, py: Python, rounds: usize, target: f64) -> (f64, [f64; 4], f64, f64) {
+        let (strategy, proof, rounds) = py.detach(|| self.game.solve(rounds.max(1), target));
+        (self.strategy, self.proof, self.rounds) = (strategy, Some(proof), rounds);
+        (proof.value, proof.gains, proof.floor, proof.ceiling)
+    }
+    /// The same numbers for the network's own play.
+    #[pyo3(signature = (nets, tau=0.0))]
+    fn check(&self, nets: &PyNets, tau: f32) -> (f64, [f64; 4], f64, f64) {
+        let proof = self.game.check(&self.game.network(nets.view(), tau));
+        (proof.value, proof.gains, proof.floor, proof.ceiling)
+    }
+    #[getter]
+    fn size(&self) -> (usize, usize, usize) {
+        (self.game.deals(), self.game.nodes(), self.game.views.len())
+    }
+    /// For each hand the player to act may hold: (probability, own cards, moves).
+    #[pyo3(signature = (nets=None))]
+    fn advice(&self, nets: Option<&PyNets>) -> PyResult<Vec<(f64, Vec<u32>, Vec<MoveRow>)>> {
+        if self.strategy.is_empty() {
+            return Err(bad("solve first"));
+        }
+        let values = self.game.move_values(&self.strategy);
+        let network = nets.map(|n| self.game.network(n.view(), 0.0));
+        Ok(self.game.roots().into_iter().map(|(set, chance)| {
+            let v = &self.game.views[set as usize];
+            let own = &v.hand.hands[v.hand.current as usize];
+            let cards = (0..TYPES as u32).flat_map(|c| std::iter::repeat_n(c, own[c as usize] as usize)).collect();
+            let moves = v.moves.iter().enumerate().map(|(a, m)| {
+                let i = v.offset + a;
+                let cards = m.cards().iter().map(|&c| c as u32).collect();
+                (m.kind, m.key, cards, self.strategy[i], values[i], network.as_ref().map_or(0.0, |n| n[i]))
+            }).collect();
+            (chance, cards, moves)
+        }).collect())
+    }
+}
+
+/// Solve endgames that come up in self-play. Returns certificates of the equilibrium and of each network, plus one
+/// row per hand and move at the first decision.
+#[pyfunction]
+#[pyo3(signature = (nets, games, seed, threads=4, max_total=12, max_nodes=300_000, rounds=1000, target=0.002, chunk=16, others=vec![]))]
+#[allow(clippy::too_many_arguments)]
+fn solve_endgames<'py>(
+    py: Python<'py>, nets: &PyNets, games: usize, seed: u64, threads: usize, max_total: u8, max_nodes: usize,
+    rounds: usize, target: f64, chunk: usize, others: Vec<PyRef<'py, PyNets>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let players: Vec<Nets> = std::iter::once(nets.view()).chain(others.iter().map(|n| n.view())).collect();
+    let width = 8 + players.len();
+    let parts = py.detach(|| {
+        parallel(games, chunk.max(1), threads, |j, n| {
+            let mut out = (vec![], vec![], vec![], vec![], vec![], 0usize);
+            for spots in endgame::collect(players[0], n, max_total, &mut seeded(seed, j)) {
+                // Play on until the tree is small enough.
+                let found = spots.iter().find_map(|g| Some((g, endgame::Endgame::new(g, max_nodes)?)));
+                let Some((g, game)) = found else {
+                    out.5 += 1;
+                    continue;
+                };
+                let (strategy, proof, used) = game.solve(rounds, target);
+                let tables: Vec<Vec<f64>> = players.iter().map(|&p| game.network(p, 0.0)).collect();
+                out.0.extend(proof.row());
+                tables.iter().for_each(|t| out.0.extend(game.check(t).row()));
+                let last = g.last.unwrap_or(moves::PASS_MOVE);
+                out.1.extend(g.hands.concat());
+                out.1.extend([g.level, g.current, g.left[0], g.left[1], g.left[2], g.left[3], last.kind, last.key, last.len]);
+                out.1.extend([g.last_player, g.finished, g.order[0], (used / 25).min(255) as u8]);
+                out.2.extend([game.deals() as u32, game.nodes() as u32]);
+                let values = game.move_values(&strategy);
+                for (set, chance) in game.roots() {
+                    let v = &game.views[set as usize];
+                    let id = (out.0.len() / (7 * (players.len() + 1)) - 1) as f64;
+                    for (a, m) in v.moves.iter().enumerate() {
+                        let i = v.offset + a;
+                        out.3.extend([id, set as f64, chance, m.kind as f64, m.key as f64, m.len as f64, strategy[i]]);
+                        out.3.push(values[i]);
+                        out.3.extend(tables.iter().map(|t| t[i]));
+                        out.4.extend(v.hand.hands[v.hand.current as usize]);
+                    }
+                }
+            }
+            out
+        })
+    });
+    let (mut proofs, mut spots, mut sizes, mut rows, mut own, mut skipped) = (vec![], vec![], vec![], vec![], vec![], 0);
+    for p in parts {
+        let offset = (proofs.len() / (7 * (players.len() + 1))) as f64;
+        rows.extend(p.3.chunks(width).flat_map(|r| std::iter::once(r[0] + offset).chain(r[1..].iter().copied())));
+        proofs.extend(p.0);
+        spots.extend(p.1);
+        sizes.extend(p.2);
+        own.extend(p.4);
+        skipped += p.5;
+    }
+    let d = PyDict::new(py);
+    let (n, m) = (sizes.len() / 2, own.len() / TYPES);
+    d.set_item("proofs", PyArray1::from_vec(py, proofs).reshape([n, players.len() + 1, 7])?)?;
+    d.set_item("spots", PyArray1::from_vec(py, spots).reshape([n, 4 * TYPES + 13])?)?;
+    d.set_item("sizes", PyArray1::from_vec(py, sizes).reshape([n, 2])?)?;
+    d.set_item("rows", PyArray1::from_vec(py, rows).reshape([m, width])?)?;
+    d.set_item("own", PyArray1::from_vec(py, own).reshape([m, TYPES])?)?;
+    d.set_item("skipped", skipped)?;
+    Ok(d)
+}
+
 #[pymodule]
 fn guandan_engine(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyNets>()?;
     m.add_class::<PyHand>()?;
+    m.add_class::<PyEndgame>()?;
+    m.add_function(wrap_pyfunction!(solve_endgames, m)?)?;
     m.add_function(wrap_pyfunction!(deal, m)?)?;
     m.add_function(wrap_pyfunction!(tribute, m)?)?;
     m.add_function(wrap_pyfunction!(self_play, m)?)?;
