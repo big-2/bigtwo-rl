@@ -223,12 +223,36 @@ fn return_card(hand: &Counts, level: u8) -> u8 {
     low.unwrap_or_else(|| held.min_by_key(|&c| strength(c, level)).unwrap())
 }
 
+/// One tribute: who paid whom, the card paid and the card returned.
+#[derive(Clone, Copy)]
+pub struct Tribute {
+    pub giver: usize,
+    pub receiver: usize,
+    pub paid: u8,
+    pub back: u8,
+}
+
 pub fn exchange_tribute(hands: &mut [Counts; 4], order: &[u8; 4], level: u8, known: &mut [Counts; 4]) -> u8 {
+    exchange_tribute_with(hands, order, level, known, |_, _| None).0
+}
+
+/// Cards a player may give back: ten or lower and not wild, or their lowest card if there is none.
+pub fn return_options(hand: &Counts, level: u8) -> Vec<u8> {
+    let held = (0..TYPES as u8).filter(|&c| hand[c as usize] > 0 && c != wild_card(level));
+    let low: Vec<u8> = held.clone().filter(|&c| c >> 2 <= 8).collect();
+    if low.is_empty() { held.min_by_key(|&c| strength(c, level)).into_iter().collect() } else { low }
+}
+
+/// `choose(receiver, hand)` may pick the card to give back; None leaves it to the engine.
+pub fn exchange_tribute_with(
+    hands: &mut [Counts; 4], order: &[u8; 4], level: u8, known: &mut [Counts; 4],
+    choose: impl Fn(usize, &Counts) -> Option<u8>,
+) -> (u8, Vec<Tribute>) {
     let [first, second, third, last] = *order;
     let double = (first ^ second) & 1 == 0;
     let mut givers = if double { vec![third, last] } else { vec![last] };
     if givers.iter().map(|&g| hands[g as usize][BIG_JOKER]).sum::<u8>() == 2 {
-        return first; // anti-tribute
+        return (first, vec![]); // anti-tribute
     }
     let paid: [u8; 4] = std::array::from_fn(|p| tribute_card(&hands[p], level));
     givers.sort_by_key(|&g| (-(strength(paid[g as usize], level) as i32), (g + 4 - first) % 4));
@@ -238,16 +262,18 @@ pub fn exchange_tribute(hands: &mut [Counts; 4], order: &[u8; 4], level: u8, kno
         hands[r][paid[g] as usize] += 1;
         known[r][paid[g] as usize] += 1;
     }
+    let mut done = vec![];
     for &(g, r) in &pairs {
-        let back = return_card(&hands[r], level) as usize;
-        hands[r][back] -= 1;
-        hands[g][back] += 1;
-        known[g][back] += 1;
+        let back = choose(r, &hands[r]).unwrap_or_else(|| return_card(&hands[r], level));
+        hands[r][back as usize] -= 1;
+        hands[g][back as usize] += 1;
+        known[g][back as usize] += 1;
+        done.push(Tribute { giver: g, receiver: r, paid: paid[g], back });
     }
     for p in 0..4 {
         for c in 0..TYPES {
             known[p][c] = known[p][c].min(hands[p][c]);
         }
     }
-    givers[0]
+    (givers[0], done)
 }

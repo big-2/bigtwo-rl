@@ -1,0 +1,17 @@
+[package]
+name = "guandan-web"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gemm = { version = "0.18", default-features = false, features = ["wasm-simd128-enable"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

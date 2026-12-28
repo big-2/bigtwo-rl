@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en" data-table="jade">
+<head>
+<meta charset="utf-8">
+<title>Guandan table</title>
+<meta name="claude:search" content="A playable game of Guandan (also written Guan Dan or 掼蛋), the Chinese partnership climbing card game with two decks, wilds and bombs. Play hands or full matches with a bot partner against two bots, get coaching on each move, practise single decisions in drills, and track progress. Dark green card table with cream cards.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Guandan</h1>
+  <nav aria-label="Pages">
+    <a href="#play">Play</a><a href="#drills">Drills</a><a href="#progress">Progress</a><a href="#guide">Guide</a>
+  </nav>
+  <claude-share></claude-share>
+  <button id="open-settings" class="icon" aria-label="Settings" title="Settings">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>
+  </button>
+</header>
+
+<main id="table" hidden>
+  <div id="bar"></div>
+  <div id="felt">
+    <div id="seat2" class="seat"></div>
+    <div id="seat3" class="seat"></div>
+    <div id="middle"></div>
+    <div id="seat1" class="seat"></div>
+    <div id="seat0" class="seat"></div>
+  </div>
+  <section id="panel" aria-label="Result and coaching" hidden></section>
+  <section id="mine" aria-label="Your hand">
+    <div id="counter" hidden></div>
+    <div id="line"><p id="status" aria-live="polite">Loading</p><button id="clear" class="text" hidden>Clear</button></div>
+    <p id="coach" aria-live="polite"></p>
+    <div id="choices"></div>
+    <div id="actions">
+      <button id="pass">Pass</button>
+      <button id="go">Play</button>
+      <button id="hint">Hint</button>
+      <button id="undo" class="icon" aria-label="Take back" title="Take back"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+      <button id="sort" class="icon" aria-label="Group cards into plays" title="Group cards into plays"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="1.5"/><path d="M14 6h7M14 12h7M14 18h7"/></svg></button>
+    </div>
+    <div id="hand"></div>
+  </section>
+</main>
+
+<main id="page" hidden></main>
+<main id="loading"><p>Setting the table</p><div class="track"><i id="loaded"></i></div><p id="load-note">Loading the bots, about 4.5 MB</p></main>
+
+<dialog id="dialog"></dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>
