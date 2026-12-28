@@ -384,28 +384,38 @@ impl PyEndgame {
     }
 }
 
-/// Solve endgames that come up in self-play. Returns certificates of the equilibrium, of the
+/// Solve endgames that come up in self-play. With `beliefs`, deals are weighted by how well they explain the play
+/// so far (exact, as the policy that produced it is known); otherwise all deals are equally likely.
+/// Returns certificates of the equilibrium, of the
 /// equilibrium without mixing and of each network, plus one
 /// row per hand and move at the first decision.
 #[pyfunction]
-#[pyo3(signature = (nets, games, seed, threads=4, max_total=12, max_nodes=300_000, rounds=1000, target=0.002, chunk=16, others=vec![]))]
+#[pyo3(signature = (nets, games, seed, threads=4, max_total=12, max_nodes=300_000, rounds=1000, target=0.002, chunk=16, others=vec![],
+    beliefs=true))]
 #[allow(clippy::too_many_arguments)]
 fn solve_endgames<'py>(
     py: Python<'py>, nets: &PyNets, games: usize, seed: u64, threads: usize, max_total: u8, max_nodes: usize,
-    rounds: usize, target: f64, chunk: usize, others: Vec<PyRef<'py, PyNets>>,
+    rounds: usize, target: f64, chunk: usize, others: Vec<PyRef<'py, PyNets>>, beliefs: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let players: Vec<Nets> = std::iter::once(nets.view()).chain(others.iter().map(|n| n.view())).collect();
     let width = 8 + players.len();
     let parts = py.detach(|| {
         parallel(games, chunk.max(1), threads, |j, n| {
-            let mut out = (vec![], vec![], vec![], vec![], vec![], 0usize);
-            for spots in endgame::collect(players[0], n, max_total, &mut seeded(seed, j)) {
+            let mut out = (vec![], vec![], vec![], vec![], vec![], 0usize, vec![]);
+            for record in endgame::collect(players[0], n, &mut seeded(seed, j)) {
                 // Play on until the tree is small enough.
-                let found = spots.iter().find_map(|g| Some((g, endgame::Endgame::new(g, max_nodes)?)));
-                let Some((g, game)) = found else {
+                let found = endgame::spots(&record, max_total)
+                    .find_map(|t| Some((t, endgame::Endgame::new(&record[t].0, max_nodes)?)));
+                let Some((t, mut game)) = found else {
                     out.5 += 1;
                     continue;
                 };
+                let g = &record[t].0;
+                if beliefs && game.reweigh(players[0], &record, t).is_none() {
+                    out.5 += 1;
+                    continue;
+                }
+                out.6.extend(<[f64; 2]>::from(game.calibration(g)));
                 let (strategy, proof, used) = game.solve(rounds, target);
                 let tables: Vec<Vec<f64>> = players.iter().map(|&p| game.network(p, 0.0)).collect();
                 out.0.extend(proof.row());
@@ -432,7 +442,8 @@ fn solve_endgames<'py>(
             out
         })
     });
-    let (mut proofs, mut spots, mut sizes, mut rows, mut own, mut skipped) = (vec![], vec![], vec![], vec![], vec![], 0);
+    let (mut proofs, mut spots, mut sizes, mut rows, mut own, mut skipped, mut calibration) =
+        (vec![], vec![], vec![], vec![], vec![], 0, vec![]);
     for p in parts {
         let offset = (proofs.len() / (7 * (players.len() + 2))) as f64;
         rows.extend(p.3.chunks(width).flat_map(|r| std::iter::once(r[0] + offset).chain(r[1..].iter().copied())));
@@ -441,6 +452,7 @@ fn solve_endgames<'py>(
         sizes.extend(p.2);
         own.extend(p.4);
         skipped += p.5;
+        calibration.extend(p.6);
     }
     let d = PyDict::new(py);
     let (n, m) = (sizes.len() / 2, own.len() / TYPES);
@@ -449,6 +461,7 @@ fn solve_endgames<'py>(
     d.set_item("sizes", PyArray1::from_vec(py, sizes).reshape([n, 2])?)?;
     d.set_item("rows", PyArray1::from_vec(py, rows).reshape([m, width])?)?;
     d.set_item("own", PyArray1::from_vec(py, own).reshape([m, TYPES])?)?;
+    d.set_item("calibration", PyArray1::from_vec(py, calibration).reshape([n, 2])?)?;
     d.set_item("skipped", skipped)?;
     Ok(d)
 }

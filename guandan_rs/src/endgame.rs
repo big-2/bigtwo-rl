@@ -1,6 +1,7 @@
 //! Equilibria of small endgames, with exact certificates.
 //!
-//! The remaining cards and hand sizes are public; every deal of them is taken as equally likely. Counterfactual
+//! The remaining cards and hand sizes are public. Every deal of them starts out equally likely; `reweigh` can then
+//! account for what the play so far says about each hand. Counterfactual
 //! regret minimisation (CFR+) finds a strategy for each player. It carries no guarantee with four players, so the
 //! result is checked instead: best responses are computed exactly over all deals.
 //! - `gains[p]`: what player p could gain by changing only their own strategy. All zero = Nash equilibrium.
@@ -9,7 +10,7 @@
 
 use crate::hand::{Hand, Rng};
 use crate::moves::*;
-use crate::sim::{choose, settle, Nets, Scored};
+use crate::sim::{choose, Nets, Scored};
 use std::collections::HashMap;
 
 /// Larger hands never give a tree small enough to solve.
@@ -41,24 +42,29 @@ pub struct View {
 pub struct Endgame {
     layers: Vec<Vec<Node>>,
     chance: Vec<f64>, // probability of each root node (one per deal)
+    dealt: Vec<[Ranks; 4]>,
     pub views: Vec<View>,
     team_offset: Vec<usize>,
     size: usize,
     team_size: usize,
 }
 
-/// Every way to share the classes in `pool` among hands of sizes `left`, with the number of card deals behind it.
-fn share(pool: &Ranks, left: [u8; 4], out: &mut Vec<([Ranks; 4], f64)>, limit: usize) {
+type Shares<const N: usize> = Vec<([[u8; N]; 4], f64)>;
+
+/// Every way to share `pool` among hands of sizes `left`, with the number of ways to do it with numbered cards.
+fn share<const N: usize>(pool: &[u8; N], left: [u8; 4], limit: usize) -> Option<Shares<N>> {
     fn ways(n: u8, parts: [u8; 4]) -> f64 {
-        let f = |k: u8| (1..=k as u32).product::<u32>() as f64;
+        let f = |k: u8| (1..=k as u64).product::<u64>() as f64;
         f(n) / parts.iter().map(|&k| f(k)).product::<f64>()
     }
-    fn go(c: usize, pool: &Ranks, left: [u8; 4], hands: &mut [Ranks; 4], w: f64, out: &mut Vec<([Ranks; 4], f64)>, limit: usize) {
-        if out.len() > limit {
-            return;
-        }
-        if c == CLASSES {
+    fn go<const N: usize>(
+        c: usize, pool: &[u8; N], left: [u8; 4], hands: &mut [[u8; N]; 4], w: f64, out: &mut Shares<N>, limit: usize,
+    ) {
+        let Some(c) = (c..N).find(|&c| pool[c] > 0) else {
             out.push((*hands, w));
+            return;
+        };
+        if out.len() > limit {
             return;
         }
         let n = pool[c];
@@ -77,7 +83,17 @@ fn share(pool: &Ranks, left: [u8; 4], out: &mut Vec<([Ranks; 4], f64)>, limit: u
         }
         (0..4).for_each(|p| hands[p][c] = 0);
     }
-    go(0, pool, left, &mut [[0; CLASSES]; 4], 1.0, out, limit);
+    let mut out = vec![];
+    go(0, pool, left, &mut [[0; N]; 4], 1.0, &mut out, limit);
+    (out.len() <= limit).then_some(out)
+}
+
+fn ranks(hands: &[Counts; 4], level: u8) -> [Ranks; 4] {
+    std::array::from_fn(|p| {
+        let mut out = [0; CLASSES];
+        (0..TYPES).for_each(|c| out[class(c, level)] += hands[p][c]);
+        out
+    })
 }
 
 /// Whether any player could hold a straight flush. Otherwise suits do not matter, and ranks are enough.
@@ -131,13 +147,9 @@ impl Endgame {
                 cards[class(c, level)].push(c as u8);
             }
         }
-        let mut deals = vec![];
-        share(&std::array::from_fn(|c| cards[c].len() as u8), root.left, &mut deals, max_nodes);
-        if deals.len() > max_nodes {
-            return None;
-        }
+        let deals = share::<CLASSES>(&std::array::from_fn(|c| cards[c].len() as u8), root.left, max_nodes)?;
         let total: f64 = deals.iter().map(|d| d.1).sum();
-        let mut game = Endgame { layers: vec![], chance: vec![], views: vec![], team_offset: vec![], size: 0, team_size: 0 };
+        let mut game = Endgame { layers: vec![], chance: vec![], dealt: vec![], views: vec![], team_offset: vec![], size: 0, team_size: 0 };
         let (mut sets, mut teams) = (Ids(HashMap::new()), Ids(HashMap::new()));
         let mut open: Vec<(Hand, u32, u128)> = vec![];
         for (n, (ranks, w)) in deals.iter().enumerate() {
@@ -150,6 +162,7 @@ impl Endgame {
                     next.by_ref().take(ranks[p][c] as usize).for_each(|&x| g.hands[p][x as usize] += 1);
                 }
             }
+            game.dealt.push(*ranks);
             open.push((g, n as u32, 0));
             game.chance.push(w / total);
         }
@@ -197,6 +210,31 @@ impl Endgame {
             open = next;
         }
         Some(game)
+    }
+
+    /// Weight each deal by how likely it makes the first `now` moves of `record`, all chosen by `nets`.
+    /// None if there are too many ways to deal the actual cards (suits mattered earlier in the hand).
+    pub fn reweigh(&mut self, nets: Nets, record: &Record, now: usize) -> Option<()> {
+        let g = &record[now].0;
+        let pool: Counts = std::array::from_fn(|c| g.hands.iter().map(|h| h[c]).sum());
+        let deals = share(&pool, g.left, 100_000)?;
+        let logs = likelihood(nets, record, now, &deals);
+        let top = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let at: HashMap<[Ranks; 4], usize> = self.dealt.iter().enumerate().map(|(i, d)| (*d, i)).collect();
+        self.chance.fill(0.0);
+        for ((hands, ways), log) in deals.iter().zip(logs) {
+            self.chance[at[&ranks(hands, g.level)]] += ways * (log - top).exp();
+        }
+        let total: f64 = self.chance.iter().sum();
+        self.chance.iter_mut().for_each(|w| *w /= total);
+        Some(())
+    }
+
+    /// (probability given to the real deal, what a calibrated belief would give it on average).
+    pub fn calibration(&self, real: &Hand) -> (f64, f64) {
+        let actual = ranks(&real.hands, real.level);
+        let at = self.dealt.iter().position(|d| *d == actual);
+        (at.map_or(0.0, |i| self.chance[i]), self.chance.iter().map(|w| w * w).sum())
     }
 
     pub fn deals(&self) -> usize {
@@ -410,31 +448,91 @@ impl Certificate {
     }
 }
 
-/// Endgames that really come up: for each self-play hand, the decisions this solver may handle, in order.
-pub fn collect(nets: Nets, games: usize, max_total: u8, rng: &mut Rng) -> Vec<Vec<Hand>> {
-    let mut hands: Vec<Hand> = (0..games).map(|_| { let t = rng.unit() < 0.5; Hand::deal(rng, t) }).collect();
-    let (mut found, mut legal, mut scored) = (vec![vec![]; games], vec![], Scored::new(nets.policy));
+/// Randomness of the policy that plays up to the endgame.
+const PLAY_TAU: f32 = 0.5;
+
+/// One self-play hand: every position with the move chosen there.
+pub type Record = Vec<(Hand, Move)>;
+
+/// Self-play hands without tribute, so that all public information is in the plays.
+pub fn collect(nets: Nets, games: usize, rng: &mut Rng) -> Vec<Record> {
+    let mut hands: Vec<Hand> = (0..games).map(|_| Hand::deal(rng, false)).collect();
+    let mut records: Vec<Record> = vec![vec![]; games];
+    let (mut legal, mut scored) = (vec![], Scored::new(nets.policy));
     let mut active: Vec<usize> = (0..games).collect();
     while !active.is_empty() {
         scored.clear();
         active.retain(|&i| {
             let g = &mut hands[i];
-            settle(g, &mut legal);
-            if g.done {
-                return false;
+            while !g.done {
+                g.legal(&mut legal);
+                if legal.len() > 1 {
+                    scored.push(g, &legal);
+                    return true;
+                }
+                records[i].push((g.clone(), legal[0]));
+                g.step(&legal[0]);
             }
-            if g.left.iter().sum::<u8>() <= max_total && fits(g) {
-                found[i].push(g.clone());
-            }
-            scored.push(g, &legal);
-            true
+            false
         });
         scored.run(nets.policy);
         for (n, &i) in active.iter().enumerate() {
             let r = scored.range(n);
-            let pick = r.start + choose(&scored.q[r.clone()], 0.5, 0.0, rng);
-            hands[i].step(&scored.moves[pick]);
+            let m = scored.moves[r.start + choose(&scored.q[r.clone()], PLAY_TAU, 0.0, rng)];
+            records[i].push((hands[i].clone(), m));
+            hands[i].step(&m);
         }
     }
-    found
+    records
+}
+
+/// Positions of a record this solver may handle, in order.
+pub fn spots(record: &Record, max_total: u8) -> impl Iterator<Item = usize> + '_ {
+    let small = move |g: &Hand| g.left.iter().sum::<u8>() <= max_total && fits(g);
+    let mut legal = vec![];
+    (0..record.len()).filter(move |&t| {
+        small(&record[t].0) && {
+            record[t].0.legal(&mut legal);
+            legal.len() > 1
+        }
+    })
+}
+
+/// Log-probability that the policy makes the first `now` moves of `record`, for each deal of the cards left then.
+/// A move depends only on public information and the mover's own cards, so players can be handled one by one.
+fn likelihood(nets: Nets, record: &Record, now: usize, deals: &Shares<TYPES>) -> Vec<f64> {
+    let mut out = vec![0.0; deals.len()];
+    let mut legal = vec![];
+    for p in 0..4 {
+        let mut at: HashMap<Counts, usize> = HashMap::new();
+        let which: Vec<usize> = deals.iter().map(|(d, _)| { let n = at.len(); *at.entry(d[p]).or_insert(n) }).collect();
+        let mut logs = vec![0.0; at.len()];
+        for (g, m) in record[..now].iter().filter(|(g, _)| g.current as usize == p) {
+            let mut scored = Scored::new(nets.policy);
+            let mut asked = vec![];
+            for (held, &id) in &at {
+                // Cards played since then are known; only the ones still held change.
+                let mut h = g.clone();
+                (0..TYPES).for_each(|c| h.hands[p][c] = h.hands[p][c] + held[c] - record[now].0.hands[p][c]);
+                h.legal(&mut legal);
+                let same = |x: &Move| (x.kind, x.key) == (m.kind, m.key) && x.cards() == m.cards();
+                match legal.iter().position(same) {
+                    None => logs[id] = f64::NEG_INFINITY,
+                    Some(_) if legal.len() == 1 => {}
+                    Some(i) => {
+                        scored.push(&h, &legal);
+                        asked.push((id, i));
+                    }
+                }
+            }
+            scored.run(nets.policy);
+            for (n, (id, i)) in asked.into_iter().enumerate() {
+                let q = &scored.q[scored.range(n)];
+                let total: f64 = q.iter().map(|x| (((x - q[i]) / PLAY_TAU) as f64).exp()).sum();
+                logs[id] -= total.ln();
+            }
+        }
+        out.iter_mut().zip(which).for_each(|(x, i)| *x += logs[i]);
+    }
+    out
 }

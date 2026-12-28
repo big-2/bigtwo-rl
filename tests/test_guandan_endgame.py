@@ -180,3 +180,17 @@ def test_endgames_from_self_play_are_certified():
     for column in (6, 8, 9):  # shares of the equilibrium and both networks add up to one per hand
         for hand in np.unique(first[:, 1]):
             assert first[first[:, 1] == hand, column].sum() == pytest.approx(1)
+
+
+def test_beliefs_are_calibrated():
+    """Exact beliefs give the real deal as much probability, on average, as they claim to."""
+    torch.manual_seed(1)
+    net = FastQNetwork(16, 8, 8)
+    with torch.no_grad():
+        net.head[-1].weight *= 20  # opinionated enough for plays to say something about hands
+    options = {"threads": 2, "max_total": 8, "max_nodes": 5000, "rounds": 1}
+    given, claimed = engine.solve_endgames(to_engine(net), 600, 3, **options)["calibration"].T
+    blind = engine.solve_endgames(to_engine(net), 600, 3, beliefs=False, **options)["calibration"][:, 0]
+    error = (given - claimed).std() / np.sqrt(len(given))
+    assert abs((given - claimed).mean()) < 4 * error
+    assert given.mean() > blind.mean() + 0.1
