@@ -23,6 +23,7 @@ from ..core.moves import (
     bomb_tier,
 )
 from .base import Agent
+from .lock import lock_in
 
 RULES = {
     "plan": "keep the number of plays left (minus bombs) as low as possible",
@@ -33,6 +34,7 @@ RULES = {
     "patience": "pass when beating a play would cost you an extra play later",
     "bombs": "bomb only to stop a player about to go out or when at most one play remains (off: bomb whenever stuck)",
     "spare": "also use a four-card bomb of jacks or lower once your partner has passed",
+    "lock": "with 14 cards or fewer, play a proven win when there is one (see lock.py)",
 }
 SIZE = {SINGLE: 1, PAIR: 2, TRIPLE: 3, FULL_HOUSE: 5, STRAIGHT: 5}
 # Average value of leading each shape, in levels, when it keeps the plan intact.
@@ -68,6 +70,8 @@ class RulesAgent(Agent):
         for m in moves:
             if len(m.cards) == game.cards_left[me]:
                 return m
+        if self.on["lock"] and game.cards_left[me] <= 14 and (lock := lock_in(game)):
+            return lock.next_move(game.last_move is None)
         hand, level = game.hands[me], game.level
         after = {m: self._plays_left(hand, level, m) for m in moves}
         normal = [m for m in moves if m.kind < BOMB]
