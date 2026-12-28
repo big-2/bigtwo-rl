@@ -362,6 +362,16 @@ impl Endgame {
         out
     }
 
+    /// The same strategy without any mixing: always its most frequent move.
+    pub fn purified(&self, strategy: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.size];
+        for v in &self.views {
+            let p = &strategy[v.offset..][..v.moves.len()];
+            out[v.offset + (0..p.len()).fold(0, |b, a| if p[a] > p[b] { a } else { b })] = 1.0;
+        }
+        out
+    }
+
     /// The network's play as a strategy: its favourite move, or its probabilities if `tau` > 0.
     pub fn network(&self, nets: Nets, tau: f32) -> Vec<f64> {
         let mut out = vec![0.0; self.size];

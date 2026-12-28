@@ -164,3 +164,19 @@ def test_straight_flush_spots_are_refused():
         engine.Endgame(engine.Hand(hands, LEVEL, 0, NONE, 0))
     hands[0, 20], hands[0, 21] = 0, 1
     assert engine.Endgame(engine.Hand(hands, LEVEL, 0, NONE, 0)).size[0] > 1
+
+
+def test_endgames_from_self_play_are_certified():
+    torch.manual_seed(0)
+    net = to_engine(FastQNetwork(16, 8, 8))
+    data = engine.solve_endgames(net, 40, 1, threads=2, max_total=8, max_nodes=5000, others=[net])
+    proofs, rows = data["proofs"], data["rows"]
+    assert len(proofs) > 5 and proofs.shape[1] == 4  # equilibrium, the same without mixing, two networks
+    assert (proofs[:, 2] == proofs[:, 3]).all()
+    assert (proofs[:, :, 1:5] > -1e-9).all()
+    assert proofs[:, 0, 1:5].max() <= proofs[:, 2, 1:5].max()
+    first = rows[rows[:, 0] == 0]
+    assert len(rows) == len(data["own"])
+    for column in (6, 8, 9):  # shares of the equilibrium and both networks add up to one per hand
+        for hand in np.unique(first[:, 1]):
+            assert first[first[:, 1] == hand, column].sum() == pytest.approx(1)

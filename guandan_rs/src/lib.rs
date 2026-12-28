@@ -384,7 +384,8 @@ impl PyEndgame {
     }
 }
 
-/// Solve endgames that come up in self-play. Returns certificates of the equilibrium and of each network, plus one
+/// Solve endgames that come up in self-play. Returns certificates of the equilibrium, of the
+/// equilibrium without mixing and of each network, plus one
 /// row per hand and move at the first decision.
 #[pyfunction]
 #[pyo3(signature = (nets, games, seed, threads=4, max_total=12, max_nodes=300_000, rounds=1000, target=0.002, chunk=16, others=vec![]))]
@@ -408,6 +409,7 @@ fn solve_endgames<'py>(
                 let (strategy, proof, used) = game.solve(rounds, target);
                 let tables: Vec<Vec<f64>> = players.iter().map(|&p| game.network(p, 0.0)).collect();
                 out.0.extend(proof.row());
+                out.0.extend(game.check(&game.purified(&strategy)).row());
                 tables.iter().for_each(|t| out.0.extend(game.check(t).row()));
                 let last = g.last.unwrap_or(moves::PASS_MOVE);
                 out.1.extend(g.hands.concat());
@@ -417,7 +419,7 @@ fn solve_endgames<'py>(
                 let values = game.move_values(&strategy);
                 for (set, chance) in game.roots() {
                     let v = &game.views[set as usize];
-                    let id = (out.0.len() / (7 * (players.len() + 1)) - 1) as f64;
+                    let id = (out.0.len() / (7 * (players.len() + 2)) - 1) as f64;
                     for (a, m) in v.moves.iter().enumerate() {
                         let i = v.offset + a;
                         out.3.extend([id, set as f64, chance, m.kind as f64, m.key as f64, m.len as f64, strategy[i]]);
@@ -432,7 +434,7 @@ fn solve_endgames<'py>(
     });
     let (mut proofs, mut spots, mut sizes, mut rows, mut own, mut skipped) = (vec![], vec![], vec![], vec![], vec![], 0);
     for p in parts {
-        let offset = (proofs.len() / (7 * (players.len() + 1))) as f64;
+        let offset = (proofs.len() / (7 * (players.len() + 2))) as f64;
         rows.extend(p.3.chunks(width).flat_map(|r| std::iter::once(r[0] + offset).chain(r[1..].iter().copied())));
         proofs.extend(p.0);
         spots.extend(p.1);
@@ -442,7 +444,7 @@ fn solve_endgames<'py>(
     }
     let d = PyDict::new(py);
     let (n, m) = (sizes.len() / 2, own.len() / TYPES);
-    d.set_item("proofs", PyArray1::from_vec(py, proofs).reshape([n, players.len() + 1, 7])?)?;
+    d.set_item("proofs", PyArray1::from_vec(py, proofs).reshape([n, players.len() + 2, 7])?)?;
     d.set_item("spots", PyArray1::from_vec(py, spots).reshape([n, 4 * TYPES + 13])?)?;
     d.set_item("sizes", PyArray1::from_vec(py, sizes).reshape([n, 2])?)?;
     d.set_item("rows", PyArray1::from_vec(py, rows).reshape([m, width])?)?;
