@@ -5,11 +5,12 @@ mod hand;
 mod moves;
 mod net;
 mod sim;
+mod study;
 
 use hand::{Hand, Rng};
 use moves::{Move, TYPES};
 use net::{PolicyNet, ValueNet, Weights};
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -230,25 +231,27 @@ fn self_play<'py>(
 
 type SearchArgs = (usize, usize, Option<u32>, f32, f32); // (candidates, worlds, depth, temperature, prior weight)
 
-fn player(nets: &PyNets, search: Option<SearchArgs>) -> PyResult<Player<'_>> {
+fn player(nets: &PyNets, search: Option<SearchArgs>, tau: f32) -> PyResult<Player<'_>> {
     if search.is_some_and(|s| s.0 == 0 || s.1 == 0) {
         return Err(bad("search needs at least one candidate and one world"));
     }
     let look = |(top_k, repeats, depth, tau, prior): SearchArgs| {
         Lookahead { top_k, repeats, depth: depth.unwrap_or(u32::MAX), tau, prior }
     };
-    Ok(Player { nets: nets.view(), search: search.map(look) })
+    Ok(Player { nets: nets.view(), search: search.map(look), tau })
 }
 
 /// Play every deal twice with teams swapped. Returns levels won by `a`, shape (deals, 2).
 #[pyfunction]
-#[pyo3(signature = (a, b, deals, seed, threads=4, search_a=None, search_b=None, tribute=0.0, chunk=64))]
+#[pyo3(signature = (a, b, deals, seed, threads=4, search_a=None, search_b=None, tribute=0.0, chunk=64,
+                    tau_a=0.0, tau_b=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn evaluate<'py>(
     py: Python<'py>, a: &PyNets, b: &PyNets, deals: usize, seed: u64, threads: usize,
     search_a: Option<SearchArgs>, search_b: Option<SearchArgs>, tribute: f32, chunk: usize,
+    tau_a: f32, tau_b: f32,
 ) -> PyResult<Bound<'py, PyArray2<i32>>> {
-    let (pa, pb) = (player(a, search_a)?, player(b, search_b)?);
+    let (pa, pb) = (player(a, search_a, tau_a)?, player(b, search_b, tau_b)?);
     let parts = py.detach(|| {
         parallel(deals, chunk.max(1), threads, |j, n| {
             let mut rng = seeded(seed, j);
@@ -263,6 +266,57 @@ fn evaluate<'py>(
     PyArray1::from_vec(py, all).reshape([deals, 2])
 }
 
+/// Fewest (plays, bombs) that empty a hand, minimising plays - bombs.
+#[pyfunction]
+fn plan(hand: PyReadonlyArray1<u8>, level: u8) -> PyResult<(u8, u8)> {
+    let hand: moves::Counts = hand.as_slice().map_err(bad)?.try_into().map_err(|_| bad("expected 54 card counts"))?;
+    if level > 12 {
+        return Err(bad("level out of range"));
+    }
+    Ok(study::plan(&hand, level))
+}
+
+/// Log sampled self-play decisions and how each option turns out in the same deal. See `study.rs`.
+#[pyfunction]
+#[pyo3(signature = (nets, games, seed, threads=4, chunk=64, label_prob=0.1, top=3, random=1, tau=0.0, tribute=0.5))]
+#[allow(clippy::too_many_arguments)]
+fn study_play<'py>(
+    py: Python<'py>, nets: &PyNets, games: usize, seed: u64, threads: usize, chunk: usize, label_prob: f32, top: usize,
+    random: usize, tau: f32, tribute: f32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (chunk, opts) = (chunk.max(1), study::StudyOptions { label_prob, top, random, tau, tribute });
+    let parts = py.detach(|| {
+        parallel(games, chunk, threads, |j, n| {
+            study::study(nets.view(), n, (j * chunk) as u32, opts, &mut seeded(seed, j))
+        })
+    });
+    let mut all = study::Study::default();
+    for mut p in parts {
+        let offset = all.hand_id.len() as u32;
+        all.index.extend(p.index.iter().map(|i| i + offset));
+        all.decisions.append(&mut p.decisions);
+        all.hand_id.append(&mut p.hand_id);
+        all.result.append(&mut p.result);
+        all.moves.append(&mut p.moves);
+        all.prob.append(&mut p.prob);
+        all.share.append(&mut p.share);
+        all.deals.append(&mut p.deals);
+        all.margins.append(&mut p.margins);
+    }
+    let d = PyDict::new(py);
+    let (n, m) = (all.hand_id.len(), all.index.len());
+    d.set_item("decisions", PyArray1::from_vec(py, all.decisions).reshape([n, study::DECISION_DIM])?)?;
+    d.set_item("hand_id", PyArray1::from_vec(py, all.hand_id))?;
+    d.set_item("result", PyArray1::from_vec(py, all.result))?;
+    d.set_item("index", PyArray1::from_vec(py, all.index))?;
+    d.set_item("moves", PyArray1::from_vec(py, all.moves).reshape([m, study::MOVE_META.len()])?)?;
+    d.set_item("prob", PyArray1::from_vec(py, all.prob))?;
+    d.set_item("share", PyArray1::from_vec(py, all.share))?;
+    d.set_item("deals", PyArray1::from_vec(py, all.deals).reshape([games, 4 * TYPES + 7])?)?;
+    d.set_item("margins", PyArray1::from_vec(py, all.margins))?;
+    Ok(d)
+}
+
 #[pymodule]
 fn guandan_engine(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyNets>()?;
@@ -271,6 +325,10 @@ fn guandan_engine(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tribute, m)?)?;
     m.add_function(wrap_pyfunction!(self_play, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate, m)?)?;
+    m.add_function(wrap_pyfunction!(plan, m)?)?;
+    m.add_function(wrap_pyfunction!(study_play, m)?)?;
+    m.add("DECISION_META", study::DECISION_META.to_vec())?;
+    m.add("MOVE_META", study::MOVE_META.to_vec())?;
     m.add("FULL_DIM", features::FULL_DIM)?;
     Ok(())
 }

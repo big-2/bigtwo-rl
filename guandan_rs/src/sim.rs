@@ -25,20 +25,20 @@ pub struct Lookahead {
 
 /// Legal moves and Q-values for a set of positions.
 #[derive(Default)]
-struct Scored {
-    moves: Vec<Move>,
+pub struct Scored {
+    pub moves: Vec<Move>,
     ends: Vec<usize>,
-    q: Vec<f32>,
+    pub q: Vec<f32>,
     batch: Batch,
 }
 
 impl Scored {
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.moves.clear();
         self.ends.clear();
         self.batch.clear();
     }
-    fn push(&mut self, g: &Hand, legal: &[Move]) {
+    pub fn push(&mut self, g: &Hand, legal: &[Move]) {
         let b = &mut self.batch;
         features::state(g, &mut b.states);
         let mut counts = [0; 16];
@@ -50,10 +50,10 @@ impl Scored {
         self.moves.extend_from_slice(legal);
         self.ends.push(self.moves.len());
     }
-    fn run(&mut self, net: &PolicyNet) {
+    pub fn run(&mut self, net: &PolicyNet) {
         self.q = if self.ends.is_empty() { vec![] } else { net.forward(&self.batch) };
     }
-    fn range(&self, i: usize) -> std::ops::Range<usize> {
+    pub fn range(&self, i: usize) -> std::ops::Range<usize> {
         if i == 0 { 0..self.ends[0] } else { self.ends[i - 1]..self.ends[i] }
     }
 }
@@ -62,7 +62,7 @@ fn argmax(q: &[f32]) -> usize {
     (0..q.len()).max_by(|&a, &b| q[a].total_cmp(&q[b])).unwrap()
 }
 
-fn choose(q: &[f32], tau: f32, eps: f32, rng: &mut Rng) -> usize {
+pub fn choose(q: &[f32], tau: f32, eps: f32, rng: &mut Rng) -> usize {
     if eps > 0.0 && rng.unit() < eps {
         return rng.below(q.len());
     }
@@ -82,7 +82,7 @@ fn choose(q: &[f32], tau: f32, eps: f32, rng: &mut Rng) -> usize {
 }
 
 /// Play through forced moves; `legal` holds the options afterwards unless the hand ended.
-fn settle(g: &mut Hand, legal: &mut Vec<Move>) {
+pub fn settle(g: &mut Hand, legal: &mut Vec<Move>) {
     while !g.done {
         g.legal(legal);
         if legal.len() > 1 {
@@ -244,11 +244,12 @@ pub fn self_play(nets: Nets, games: usize, o: SelfPlay, rng: &mut Rng) -> Sample
 pub struct Player<'a> {
     pub nets: Nets<'a>,
     pub search: Option<Lookahead>,
+    pub tau: f32, // temperature when not searching; 0 plays the best move
 }
 
 /// Choose moves for positions owned by one player.
 fn decide(player: &Player, hands: &[&Hand], scored: &Scored, rng: &mut Rng) -> Vec<usize> {
-    let mut picks: Vec<usize> = (0..hands.len()).map(|n| argmax(&scored.q[scored.range(n)])).collect();
+    let mut picks: Vec<usize> = (0..hands.len()).map(|n| choose(&scored.q[scored.range(n)], player.tau, 0.0, rng)).collect();
     let Some(look) = player.search else { return picks };
     let (mut branches, mut plan) = (Vec::new(), Vec::new());
     for (n, g) in hands.iter().enumerate() {
