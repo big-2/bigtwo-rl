@@ -60,6 +60,7 @@ def _slices(blocks: dict[str, int]) -> tuple[dict[str, slice], int]:
 STATE_SLICES, STATE_DIM = _slices(_STATE_BLOCKS)
 ACTION_SLICES, ACTION_DIM = _slices(_ACTION_BLOCKS)
 _STATIC_DIM = ACTION_SLICES["cards_left"].start
+PLAN_PLAYS, PLAN_BOMBS = 13, 6  # one-hot sizes of the optional plan columns
 
 
 @lru_cache(maxsize=13)
@@ -86,8 +87,8 @@ def _encode_move(move: Move, level: int) -> np.ndarray:
     return out
 
 
-def encode_actions(game: GuandanHand, moves: list[Move]) -> np.ndarray:
-    """Return a (len(moves), ACTION_DIM) uint8 array."""
+def encode_actions(game: GuandanHand, moves: list[Move], plans: bool = False) -> np.ndarray:
+    """Return a (len(moves), ACTION_DIM) uint8 array; ``plans`` adds the engine's plays-left columns."""
     level = game.level
     out = np.zeros((len(moves), ACTION_DIM), dtype=np.uint8)
     for i, move in enumerate(moves):
@@ -97,6 +98,14 @@ def encode_actions(game: GuandanHand, moves: list[Move]) -> np.ndarray:
     counts = left @ _strength_matrix(level)
     thermometer = counts[:, :, None] >= np.arange(1, 5)
     out[:, ACTION_SLICES["left_strength_counts"]] = thermometer.reshape(len(moves), -1)
+    if plans:
+        import guandan_engine
+
+        extra = np.zeros((len(moves), PLAN_PLAYS + PLAN_BOMBS), dtype=np.uint8)
+        for row, rest in zip(extra, left.astype(np.uint8), strict=True):
+            plays, bombs = guandan_engine.plan(rest, level)
+            row[min(plays, PLAN_PLAYS - 1)] = row[PLAN_PLAYS + min(bombs, PLAN_BOMBS - 1)] = 1
+        out = np.concatenate([out, extra], axis=1)
     return out
 
 

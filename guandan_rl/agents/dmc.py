@@ -74,10 +74,11 @@ class DMCAgent(Agent):
         chosen = [m[0] for m in legal]
         open_ = [i for i, m in enumerate(legal) if len(m) > 1]
         if open_:
+            plans = getattr(self.net, "config", {}).get("plans", False)
             picks = greedy_choices(
                 self.net,
                 [encode_state(games[i], scores[i]) for i in open_],
-                [encode_actions(games[i], legal[i]) for i in open_],
+                [encode_actions(games[i], legal[i], plans) for i in open_],
             )
             for i, pick in zip(open_, picks, strict=True):
                 chosen[i] = legal[i][pick]

@@ -14,22 +14,23 @@ from guandan_rl.training.search_trainer import (  # noqa: E402
 )
 
 
-def small_nets():
+def small_nets(plans=False):
     torch.manual_seed(0)
-    return FastQNetwork(32, 16, 8), ValueNetwork(16)
+    return FastQNetwork(32, 16, 8, plans), ValueNetwork(16, plans)
 
 
-def test_networks_match_the_engine():
-    policy, value = small_nets()
+@pytest.mark.parametrize("plans", [False, True])
+def test_networks_match_the_engine(plans):
+    policy, value = small_nets(plans)
     assert engine.FULL_DIM == FULL_DIM
     hand = engine.Hand(*engine.deal(4, True), 0)
     nets = to_engine(policy, value)
     with torch.no_grad():
         for _ in range(30):
-            actions = torch.from_numpy(hand.actions())
+            actions = torch.from_numpy(hand.actions(plans))
             q = policy(torch.from_numpy(hand.state()[None]), actions, torch.zeros(len(actions), dtype=torch.long))
             np.testing.assert_allclose(hand.q(nets), q.numpy(), atol=1e-4)
-            v = value(torch.from_numpy(hand.full_state()[None]))
+            v = value(torch.from_numpy(hand.full_state(plans)[None]))
             np.testing.assert_allclose(hand.value(nets), v.item(), atol=1e-4)
             hand.step(0)
 
@@ -50,7 +51,51 @@ def test_samples_are_consistent():
     # Relabelling suits never changes how many cards a hand holds.
     rows = torch.from_numpy(data["full"].astype(np.int64))
     for order in FULL_ORDERS:
-        assert (rows[:, order][:, :54].sum(1) == rows[:, :54].sum(1)).all()
+        assert (rows[:, order[: rows.shape[1]]][:, :54].sum(1) == rows[:, :54].sum(1)).all()
+
+
+def test_plan_inputs_start_without_effect_and_match_python():
+    from guandan_rl.core.features import encode_actions
+    from guandan_rl.core.game import GuandanHand
+
+    hands, level, leader, known = engine.deal(9, True)
+    fast, slow = engine.Hand(hands, level, leader, known, leader & 1), GuandanHand(hands, level, leader, known)
+    before = small_nets()
+    after = small_nets()
+    for net in after:
+        net.add_plans()
+    before, after = to_engine(*before), to_engine(*after)
+    while not slow.done:
+        assert (fast.actions(True) == encode_actions(slow, slow.legal_moves(), plans=True)).all()
+        np.testing.assert_allclose(fast.q(before), fast.q(after), atol=1e-5)
+        np.testing.assert_allclose(fast.value(before), fast.value(after), atol=1e-5)
+        pick = len(slow.legal_moves()) // 2
+        slow.step(slow.legal_moves()[pick])
+        fast.step(pick)
+
+
+def test_training_against_a_fixed_opponent_labels_only_the_learner():
+    nets, weak = to_engine(*small_nets(True)), to_engine(FastQNetwork(16, 8, 8))
+    options = {"depth": None, "label_prob": 1.0, "value_prob": 1.0, "tau": 1.0, "look_tau": 1.0, "eps": 0.0}
+    alone = engine.self_play(nets, 40, 3, **options)
+    paired = engine.self_play(nets, 40, 3, opponent=weak, **options)
+    assert alone["full"][:, -1].sum() == 0
+    # The last column says the learner is to act; only those decisions carry labels.
+    assert paired["full"][:, -1].sum() == len(paired["states"]) < len(paired["full"])
+    assert paired["full"].shape[1] == engine.FULL_PLAN_DIM
+
+
+def test_imitation_and_fixed_opponent_runs(tmp_path):
+    threads = torch.get_num_threads()
+    shared = {
+        "save_dir": str(tmp_path), "minutes": 0.02, "threads": 1, "hidden": 32, "width": 16, "head": 8,
+        "value_hidden": 16, "hands_per_iteration": 32, "batch_size": 64, "depth": 2, "eval_deals": 8,
+    }
+    first = SearchTrainer(SearchConfig(run_name="a", **shared)).train()
+    copied = SearchTrainer(SearchConfig(run_name="b", teacher=str(first), teacher_minutes=0.01, **shared)).train()
+    rival = SearchTrainer(SearchConfig(run_name="c", init_from=str(copied), opponent=str(first), **shared)).train()
+    torch.set_num_threads(threads)
+    assert DMCAgent.load(rival).net.config["plans"]
 
 
 def test_policy_loss_prefers_better_moves():

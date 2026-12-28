@@ -30,9 +30,13 @@ pub struct Scored {
     ends: Vec<usize>,
     pub q: Vec<f32>,
     batch: Batch,
+    plans: bool,
 }
 
 impl Scored {
+    pub fn new(net: &PolicyNet) -> Self {
+        Scored { plans: net.plans(), ..Default::default() }
+    }
     pub fn clear(&mut self) {
         self.moves.clear();
         self.ends.clear();
@@ -44,7 +48,7 @@ impl Scored {
         let mut counts = [0; 16];
         features::action_base(g, &mut counts, &mut b.bases);
         for m in legal {
-            features::action_delta(g, &counts, m, &mut b.deltas);
+            features::action_delta(g, &counts, m, self.plans, &mut b.deltas);
         }
         b.sizes.push(legal.len());
         self.moves.extend_from_slice(legal);
@@ -92,40 +96,68 @@ pub fn settle(g: &mut Hand, legal: &mut Vec<Move>) {
     }
 }
 
+/// Who plays. `opponent`, if any, is a fixed policy for team 1 while `nets` plays (and learns for) team 0.
+#[derive(Clone, Copy)]
+pub struct Seats<'a> {
+    pub nets: Nets<'a>,
+    pub opponent: Option<&'a PolicyNet>,
+}
+
+impl<'a> Seats<'a> {
+    fn policies(&self) -> [&'a PolicyNet; 2] {
+        [self.nets.policy, self.opponent.unwrap_or(self.nets.policy)]
+    }
+    /// Which batch a player's decisions go to: only one is needed when all seats share a policy.
+    fn side(&self, player: u8) -> usize {
+        (self.opponent.is_some() && player & 1 == 1) as usize
+    }
+    fn learner(&self, player: u8) -> bool {
+        self.opponent.is_some() && player & 1 == 0
+    }
+}
+
 /// Finish (or cut off at `depth`) every position; returns team 0's value, scaled to +-1.
-pub fn rollout(nets: Nets, hands: &mut [Hand], depth: u32, tau: f32, rng: &mut Rng) -> Vec<f32> {
+pub fn rollout(seats: Seats, hands: &mut [Hand], depth: u32, tau: f32, rng: &mut Rng) -> Vec<f32> {
     let mut out = vec![0.0; hands.len()];
-    let (mut scored, mut legal, mut full) = (Scored::default(), Vec::new(), Sparse::default());
+    let nets = seats.nets;
+    let mut scored = seats.policies().map(Scored::new);
+    let mut owned: [Vec<usize>; 2] = Default::default();
+    let (mut legal, mut full) = (Vec::new(), Sparse::default());
     for (hands, out) in hands.chunks_mut(WIDTH).zip(out.chunks_mut(WIDTH)) {
         let mut active: Vec<usize> = (0..hands.len()).collect();
         let mut ply = 0;
         while !active.is_empty() {
-            scored.clear();
+            scored.iter_mut().for_each(|s| s.clear());
+            owned.iter_mut().for_each(|o| o.clear());
             active.retain(|&i| {
                 settle(&mut hands[i], &mut legal);
                 if hands[i].done {
                     out[i] = hands[i].margin() as f32 / 3.0;
                 } else if nets.value.is_none() || ply < depth {
-                    scored.push(&hands[i], &legal);
+                    let side = seats.side(hands[i].current);
+                    scored[side].push(&hands[i], &legal);
+                    owned[side].push(i);
                     return true;
                 }
                 !hands[i].done
             });
-            if ply >= depth && nets.value.is_some() {
+            if let Some(value) = nets.value.filter(|_| ply >= depth) {
                 full.clear();
-                active.iter().for_each(|&i| features::full_state(&hands[i], &mut full));
+                active.iter().for_each(|&i| value.encode(&hands[i], seats.learner(hands[i].current), &mut full));
                 if !active.is_empty() {
-                    for (&i, v) in active.iter().zip(nets.value.unwrap().forward(&full)) {
+                    for (&i, v) in active.iter().zip(value.forward(&full)) {
                         out[i] = if hands[i].current & 1 == 0 { v } else { -v };
                     }
                 }
                 break;
             }
-            scored.run(nets.policy);
-            for (n, &i) in active.iter().enumerate() {
-                let r = scored.range(n);
-                let pick = r.start + choose(&scored.q[r.clone()], tau, 0.0, rng);
-                hands[i].step(&scored.moves[pick]);
+            for ((scored, owned), net) in scored.iter_mut().zip(&owned).zip(seats.policies()) {
+                scored.run(net);
+                for (n, &i) in owned.iter().enumerate() {
+                    let r = scored.range(n);
+                    let pick = r.start + choose(&scored.q[r.clone()], tau, 0.0, rng);
+                    hands[i].step(&scored.moves[pick]);
+                }
             }
             ply += 1;
         }
@@ -170,9 +202,13 @@ pub struct SelfPlay {
 /// Play `games` hands. At sampled decisions, each candidate action is tried in the real deal and
 /// scored by look-ahead. Regressing on these averages over hidden cards with exactly the right
 /// weights, so the learned Q never relies on information a player does not have.
-pub fn self_play(nets: Nets, games: usize, o: SelfPlay, rng: &mut Rng) -> Samples {
+/// With a fixed opponent, only the learner's decisions (team 0) are labelled.
+pub fn self_play(seats: Seats, games: usize, o: SelfPlay, rng: &mut Rng) -> Samples {
+    let nets = seats.nets;
+    let plans = nets.policy.plans();
     let mut s = Samples::default();
-    let mut scored = Scored::default();
+    let mut scored = seats.policies().map(Scored::new);
+    let mut owned: [Vec<usize>; 2] = Default::default();
     let mut legal = Vec::new();
     let (mut branches, mut meta) = (Vec::new(), Vec::new());
     let mut hands: Vec<Hand> = (0..games).map(|_| { let t = rng.unit() < o.tribute; Hand::deal(rng, t) }).collect();
@@ -180,34 +216,42 @@ pub fn self_play(nets: Nets, games: usize, o: SelfPlay, rng: &mut Rng) -> Sample
     let mut full = Sparse::default();
     let mut active: Vec<usize> = (0..games).collect();
     loop {
-        scored.clear();
+        scored.iter_mut().for_each(|s| s.clear());
+        owned.iter_mut().for_each(|o| o.clear());
         active.retain(|&i| {
             settle(&mut hands[i], &mut legal);
             if !hands[i].done {
-                scored.push(&hands[i], &legal);
+                let side = seats.side(hands[i].current);
+                scored[side].push(&hands[i], &legal);
+                owned[side].push(i);
             }
             !hands[i].done
         });
         if active.is_empty() {
             break;
         }
-        scored.run(nets.policy);
+        scored.iter_mut().zip(seats.policies()).for_each(|(s, net)| s.run(net));
         s.decisions += active.len();
-        for (n, &i) in active.iter().enumerate() {
+        for (side, n, i) in (0..2).flat_map(|side| owned[side].iter().enumerate().map(move |(n, &i)| (side, n, i))) {
+            let scored = &scored[side];
             let (r, g) = (scored.range(n), &mut hands[i]);
             let q = &scored.q[r.clone()];
             if rng.unit() < o.value_prob {
                 full.clear();
-                features::full_state(g, &mut full);
-                features::dense(full.row(0), features::FULL_DIM, &mut s.full);
+                let width = nets.value.map_or(features::FULL_DIM, |v| v.inputs());
+                match nets.value {
+                    Some(v) => v.encode(g, seats.learner(g.current), &mut full),
+                    None => features::full_state(g, None, &mut full),
+                }
+                features::dense(full.row(0), width, &mut s.full);
                 value_rows.push((i, g.current & 1 == 0));
             }
-            if rng.unit() < o.label_prob {
+            if side == 0 && rng.unit() < o.label_prob {
                 let row = s.states.len() / features::STATE_DIM;
                 features::dense(scored.batch.states.row(n), features::STATE_DIM, &mut s.states);
                 for a in candidates(q, o.look.top_k, o.extra, rng) {
                     let m = &scored.moves[r.start + a];
-                    features::action_dense(g, m, &mut s.actions);
+                    features::action_dense(g, m, plans, &mut s.actions);
                     s.index.push(row as i64);
                     s.q.push(q[a]);
                     meta.push(g.current & 1 == 0);
@@ -226,7 +270,7 @@ pub fn self_play(nets: Nets, games: usize, o: SelfPlay, rng: &mut Rng) -> Sample
             g.step(&scored.moves[pick]);
         }
     }
-    let values = rollout(nets, &mut branches, o.look.depth, o.look.tau, rng);
+    let values = rollout(seats, &mut branches, o.look.depth, o.look.tau, rng);
     // With repeats = 0 there are no branches, hence no targets.
     s.targets = values
         .chunks(o.look.repeats.max(1))
@@ -266,7 +310,7 @@ fn decide(player: &Player, hands: &[&Hand], scored: &Scored, rng: &mut Rng) -> V
         }
         plan.push(cand);
     }
-    let values = rollout(player.nets, &mut branches, look.depth, look.tau, rng);
+    let values = rollout(Seats { nets: player.nets, opponent: None }, &mut branches, look.depth, look.tau, rng);
     let mut at = 0;
     for (n, cand) in plan.iter().enumerate() {
         let sign = if hands[n].current & 1 == 0 { 1.0 } else { -1.0 };
@@ -286,7 +330,7 @@ fn decide(player: &Player, hands: &[&Hand], scored: &Scored, rng: &mut Rng) -> V
 /// Play the given hands with `players[0]` as team 0; returns team 0's margins.
 pub fn play(players: [Player; 2], hands: &mut [Hand], rng: &mut Rng) -> Vec<i32> {
     let mut legal = Vec::new();
-    let mut scored = [Scored::default(), Scored::default()];
+    let mut scored = players.map(|p| Scored::new(p.nets.policy));
     let mut active: Vec<usize> = (0..hands.len()).collect();
     while !active.is_empty() {
         scored.iter_mut().for_each(|s| s.clear());

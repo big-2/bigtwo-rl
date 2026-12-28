@@ -2,6 +2,7 @@
 
 use crate::hand::Hand;
 use crate::moves::*;
+use crate::plan::plan;
 
 const KEYS: usize = 16;
 pub const STATE_DIM: usize = 897;
@@ -12,6 +13,17 @@ const ACT_TIER: usize = ACT_KEY + KEYS;
 const ACT_WILDS: usize = ACT_TIER + 10;
 const ACT_LEFT: usize = ACT_WILDS + 3;
 const ACT_COUNTS: usize = ACT_LEFT + 28;
+
+/// Optional extra columns: plays and bombs left by `plan`, one-hot.
+pub const PLAN_DIM: usize = PLAN_PLAYS + PLAN_BOMBS;
+const PLAN_PLAYS: usize = 13;
+const PLAN_BOMBS: usize = 6;
+
+fn add_plan(hand: &Counts, level: u8, at: usize, out: &mut Sparse) {
+    let (plays, bombs) = plan(hand, level);
+    out.add(at + (plays as usize).min(PLAN_PLAYS - 1), 1);
+    out.add(at + PLAN_PLAYS + (bombs as usize).min(PLAN_BOMBS - 1), 1);
+}
 
 /// Rows of (column, value) pairs.
 #[derive(Default, Clone)]
@@ -137,9 +149,11 @@ const FULL_SEATS: usize = FULL_WILDS + 4 * 3;
 const FULL_BEAT: usize = FULL_SEATS + 4 * 28 + 12;
 const FULL_LEVEL: usize = FULL_BEAT + 11 + KEYS + 10 + 4 + 3;
 pub const FULL_DIM: usize = FULL_LEVEL + 13;
+pub const FULL_PLAN_DIM: usize = FULL_DIM + 4 * PLAN_DIM + 1;
 
 /// Every player's cards, seen from the player to act. Only for the training-time value network.
-pub fn full_state(g: &Hand, out: &mut Sparse) {
+/// `plans` adds each hand's plan and whether the team to act is the one being trained against a fixed opponent.
+pub fn full_state(g: &Hand, plans: Option<bool>, out: &mut Sparse) {
     let (me, level) = (g.current as usize, g.level);
     for i in 0..4 {
         let cards = &g.hands[(me + i) % 4];
@@ -163,6 +177,12 @@ pub fn full_state(g: &Hand, out: &mut Sparse) {
     }
     out.add(FULL_BEAT + 11 + KEYS + 10 + 4 + g.passes.min(2) as usize, 1);
     out.add(FULL_LEVEL + level as usize, 1);
+    if let Some(learner) = plans {
+        for i in 0..4 {
+            add_plan(&g.hands[(me + i) % 4], level, FULL_DIM + i * PLAN_DIM, out);
+        }
+        out.add(FULL_PLAN_DIM - 1, learner as u8);
+    }
     out.end_row();
 }
 
@@ -178,7 +198,7 @@ pub fn action_base(g: &Hand, counts: &mut [u8; KEYS], out: &mut Sparse) {
 }
 
 /// One action's own features plus corrections to the shared base.
-pub fn action_delta(g: &Hand, counts: &[u8; KEYS], m: &Move, out: &mut Sparse) {
+pub fn action_delta(g: &Hand, counts: &[u8; KEYS], m: &Move, plans: bool, out: &mut Sparse) {
     let wild = wild_card(g.level);
     add_cards(out, 0, m.cards());
     out.add(ACT_KIND + m.kind as usize, 1);
@@ -196,16 +216,25 @@ pub fn action_delta(g: &Hand, counts: &[u8; KEYS], m: &Move, out: &mut Sparse) {
             out.items.push(((ACT_COUNTS + k * 4 + now[k] as usize) as u16, -1.0));
         }
     }
+    if plans {
+        let mut rest = g.hands[g.current as usize];
+        m.cards().iter().for_each(|&c| rest[c as usize] -= 1);
+        add_plan(&rest, g.level, ACTION_DIM, out);
+    }
     out.end_row();
 }
 
+pub fn action_dim(plans: bool) -> usize {
+    if plans { ACTION_DIM + PLAN_DIM } else { ACTION_DIM }
+}
+
 /// Dense action row, for training data.
-pub fn action_dense(g: &Hand, m: &Move, out: &mut Vec<u8>) {
+pub fn action_dense(g: &Hand, m: &Move, plans: bool, out: &mut Vec<u8>) {
     let (mut s, mut counts) = (Sparse::default(), [0; KEYS]);
     action_base(g, &mut counts, &mut s);
-    action_delta(g, &counts, m, &mut s);
+    action_delta(g, &counts, m, plans, &mut s);
     let at = out.len();
-    out.resize(at + ACTION_DIM, 0);
+    out.resize(at + action_dim(plans), 0);
     for &(i, v) in &s.items {
         out[at + i as usize] = (out[at + i as usize] as i32 + v as i32) as u8;
     }

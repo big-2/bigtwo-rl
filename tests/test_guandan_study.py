@@ -110,3 +110,16 @@ def test_rules_agent_plays_legally_and_beats_greedy():
     assert weaker["win_rate"] > 0.75
     with pytest.raises(ValueError, match="Unknown rules"):
         RulesAgent(without=("nonsense",))
+
+
+def test_plan_cache_does_not_mix_up_hands():
+    rng = np.random.default_rng(0)
+    hands = [np.bincount(rng.choice(54, 6), minlength=54).clip(0, 2).astype(np.uint8) for _ in range(3000)]
+    cases = [(h, level) for h in hands for level in (0, 1, 2, 7)]
+    first = [engine.plan(h, level) for h, level in cases]
+    order = rng.permutation(len(cases))
+    assert all(engine.plan(*cases[i]) == first[i] for i in order)
+    # A level only matters through its wild and which cards count as level cards, so without the wild it changes nothing.
+    for h in hands:
+        if not h[[2, 30]].any():
+            assert engine.plan(h, 0) == engine.plan(h, 7)

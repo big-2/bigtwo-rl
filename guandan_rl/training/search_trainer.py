@@ -29,7 +29,7 @@ import torch
 from ..agents.dmc import DMCAgent
 from ..agents.fast import FastQNetwork, ValueNetwork, suit_order_full
 from ..core.cards import HEARTS
-from ..core.features import SUIT_PERMUTATIONS
+from ..core.features import ACTION_DIM, SUIT_PERMUTATIONS
 
 try:
     import guandan_engine as engine
@@ -54,6 +54,8 @@ class SearchConfig:
     teacher: str = ""  # checkpoint to imitate first
     teacher_minutes: float = 3.0
     init_from: str = ""  # continue from a checkpoint of this trainer
+    plans: bool = True  # tell the networks how few plays each option leaves
+    opponent: str = ""  # train only to beat this fixed checkpoint (measures how exploitable it is)
     benchmark: str = ""  # checkpoint to measure against; selects best.pt
     hands_per_iteration: int = 2048
     label_prob: float = 0.12
@@ -159,8 +161,10 @@ class Window:
                 store.append(x)
         states, actions, targets, old, counts = (torch.from_numpy(np.concatenate(x)) for x in out)
         state_order, action_order = SUIT_PERMUTATIONS[rng.integers(len(SUIT_PERMUTATIONS))]
+        # Plan columns follow the card columns and do not depend on suits.
+        columns = torch.cat([torch.from_numpy(action_order), torch.arange(len(action_order), actions.shape[1])])
         return (
-            states[:, torch.from_numpy(state_order)], actions[:, torch.from_numpy(action_order)], targets, old,
+            states[:, torch.from_numpy(state_order)], actions[:, columns], targets, old,
             torch.repeat_interleave(torch.arange(n), counts),
         )
 
@@ -173,7 +177,7 @@ class Window:
             full.append(part["full"][rows])
             outcomes.append(part["outcomes"][rows])
         order = FULL_ORDERS[rng.integers(len(FULL_ORDERS))]
-        return torch.from_numpy(np.concatenate(full))[:, order], torch.from_numpy(np.concatenate(outcomes))
+        return torch.from_numpy(np.concatenate(full))[:, order[: full[0].shape[1]]], torch.from_numpy(np.concatenate(outcomes))
 
 
 class SearchTrainer:
@@ -184,6 +188,7 @@ class SearchTrainer:
         torch.manual_seed(config.seed)
         torch.set_num_threads(config.threads)
         self.rng = np.random.default_rng(config.seed)
+        self.imitating = bool(config.teacher and not config.init_from)
         self.policy = FastQNetwork(config.hidden, config.width, config.head)
         self.value = ValueNetwork(config.value_hidden)
         if config.init_from:
@@ -192,13 +197,21 @@ class SearchTrainer:
             self.policy.load_state_dict(data["model"])
             self.value = ValueNetwork(**data["value_config"])
             self.value.load_state_dict(data["value"])
-        self.nets = (self.policy, self.value)
-        self.averages = tuple(copy.deepcopy(n).eval() for n in self.nets)
-        self.optimizers = [torch.optim.Adam(n.parameters(), lr=config.learning_rate, fused=True) for n in self.nets]
+        self._prepare(plans=config.plans and not self.imitating)
+        self.opponent = to_engine(DMCAgent.load(config.opponent).net) if config.opponent else None
         self.benchmark = to_engine(DMCAgent.load(config.benchmark).net) if config.benchmark else None
         self.run_dir = Path(config.save_dir) / config.run_name
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.history: list[dict] = []
+
+    def _prepare(self, plans: bool) -> None:
+        """Set up averaging and optimisers, after adding the plan inputs if wanted."""
+        self.nets = (self.policy, self.value)
+        if plans:
+            for net in self.nets:
+                net.add_plans()
+        self.averages = tuple(copy.deepcopy(n).eval() for n in self.nets)
+        self.optimizers = [torch.optim.Adam(n.parameters(), lr=self.config.learning_rate, fused=True) for n in self.nets]
 
     def save(self, name: str) -> Path:
         """Write a checkpoint loadable by ``DMCAgent.load``."""
@@ -268,7 +281,7 @@ class SearchTrainer:
         settings = {
             "threads": cfg.threads, "top_k": cfg.top_k, "extra": cfg.extra, "label_prob": cfg.label_prob,
             "depth": None if cfg.depth < 0 else cfg.depth, "value_prob": cfg.value_prob, "tau": tau,
-            "look_tau": tau, "eps": cfg.eps, **overrides,
+            "look_tau": tau, "eps": cfg.eps, "opponent": self.opponent, **overrides,
         }
         return engine.self_play(nets, cfg.hands_per_iteration, int(self.rng.integers(2**62)), **settings)
 
@@ -279,6 +292,7 @@ class SearchTrainer:
         window = Window(cfg.replay_iterations)
         while time.time() - start < cfg.teacher_minutes * 60:
             data = self.generate(teacher, repeats=0, tau=cfg.tau, top_k=12, extra=4, label_prob=0.5, eps=0.05)
+            data["actions"] = data["actions"][:, :ACTION_DIM]
             losses = self.update(window, window.add(data, "q"), len(data["full"]), "q")
         if cfg.objective == "policy":  # turn values into logits: softmax(q / tau)
             with torch.no_grad():
@@ -298,8 +312,11 @@ class SearchTrainer:
         cfg = self.config
         (self.run_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
         start = time.time()
-        if cfg.teacher and not cfg.init_from:
-            self.imitate(start)
+        if self.imitating:
+            self.imitate(start)  # from data without the plan inputs, which are added afterwards
+            for net, average in zip(self.nets, self.averages, strict=True):
+                net.load_state_dict(average.state_dict())
+            self._prepare(cfg.plans)
         window, best = Window(cfg.replay_iterations), -float("inf")
         begin = last_eval = time.time()
         hands = labels = iteration = 0

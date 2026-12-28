@@ -9,7 +9,11 @@ from guandan_rl.training.search_trainer import SearchConfig, SearchTrainer
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     for field in fields(SearchConfig):
-        parser.add_argument(f"--{field.name.replace('_', '-')}", type=type(field.default), default=field.default)
+        flag = f"--{field.name.replace('_', '-')}"
+        if isinstance(field.default, bool):
+            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=field.default)
+        else:
+            parser.add_argument(flag, type=type(field.default), default=field.default)
     best = SearchTrainer(SearchConfig(**vars(parser.parse_args()))).train()
     print(f"Best checkpoint: {best}")
 

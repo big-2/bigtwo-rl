@@ -3,69 +3,8 @@
 
 use crate::hand::{Hand, Rng};
 use crate::moves::*;
-use crate::sim::{choose, rollout, settle, Nets, Scored};
-
-/// Fewest plays needed to empty a hand, as (plays without bombs, bombs), minimising plays - bombs.
-/// A bomb usually wins the lead back, so it pays for one weak play. Full houses count as one play.
-pub fn plan(hand: &Counts, level: u8) -> (u8, u8) {
-    let mut natural = *hand;
-    let wilds = std::mem::take(&mut natural[wild_card(level) as usize]) as usize;
-    let mut best = plan_wild(&natural, wilds, level as usize);
-    let mut flushes: Vec<Vec<u8>> = vec![];
-    straight_flushes(&natural, wilds, |_, cards| flushes.push(cards.to_vec()));
-    for cards in flushes {
-        let mut rest = natural;
-        cards.iter().for_each(|&c| rest[c as usize] -= 1);
-        let (p, b) = plan_wild(&rest, wilds + cards.len() - 5, level as usize);
-        best = better(best, (p, b + 1));
-    }
-    (best.0 as u8, best.1 as u8)
-}
-
-fn better(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
-    if (b.0 - b.1, b.0) < (a.0 - a.1, a.0) { b } else { a }
-}
-
-fn plan_wild(natural: &Counts, wilds: usize, level: usize) -> (i32, i32) {
-    let mut ranks: [u8; 13] = std::array::from_fn(|r| natural[r * 4..r * 4 + 4].iter().sum());
-    let (small, big) = (natural[SMALL_JOKER], natural[BIG_JOKER]);
-    let all = small == 2 && big == 2;
-    // Joker pairs can ride along in a full house, single jokers cannot.
-    let pairs = if all { 0 } else { (small == 2) as i32 + (big == 2) as i32 };
-    let jokers = ((small == 1) as i32 + (big == 1) as i32, all as i32);
-    let mut best = (99, 0);
-    // Give each wild every possible rank in turn.
-    let options = |n: usize| if n > 0 { 0..13 } else { level..level + 1 };
-    for a in options(wilds) {
-        for b in options(wilds.saturating_sub(1)) {
-            if wilds == 2 && b < a {
-                continue;
-            }
-            ranks[a] += (wilds > 0) as u8;
-            ranks[b] += (wilds > 1) as u8;
-            pack(&mut ranks, pairs, 0, 0, &mut best);
-            ranks[a] -= (wilds > 0) as u8;
-            ranks[b] -= (wilds > 1) as u8;
-        }
-    }
-    (best.0 + jokers.0, best.1 + jokers.1)
-}
-
-/// Try every set of straights, tubes and plates; the rest goes as groups of one rank.
-fn pack(ranks: &mut [u8; 13], pairs: i32, start: usize, taken: i32, best: &mut (i32, i32)) {
-    let mut n = [0i32; 5];
-    ranks.iter().for_each(|&c| n[c.min(4) as usize] += 1);
-    *best = better(*best, (taken + n[1] + (n[2] + pairs).max(n[3]), n[4]));
-    for i in start..35 {
-        let (window, length, size) = if i < 10 { (i, 5, 1) } else if i < 22 { (i - 10, 3, 2) } else { (i - 22, 2, 3) };
-        let rank = |j: usize| if window + j == 0 { 12 } else { window + j - 1 };
-        if (0..length).all(|j| ranks[rank(j)] >= size) {
-            (0..length).for_each(|j| ranks[rank(j)] -= size);
-            pack(ranks, pairs, i, taken + 1, best);
-            (0..length).for_each(|j| ranks[rank(j)] += size);
-        }
-    }
-}
+use crate::plan::plan;
+use crate::sim::{choose, rollout, settle, Nets, Scored, Seats};
 
 /// Columns after the five 54-card blocks (own, next, partner, previous hand, all played cards).
 pub const DECISION_META: [&str; 32] = [
@@ -153,7 +92,7 @@ pub fn study(nets: Nets, games: usize, first_id: u32, o: StudyOptions, rng: &mut
         s.deals.extend([g.level, g.current, *t as u8, 0, 0, 0, 0]);
     }
     let mut turns = vec![[0u8; 4]; games];
-    let (mut scored, mut legal) = (Scored::default(), Vec::new());
+    let (mut scored, mut legal) = (Scored::new(nets.policy), Vec::new());
     let (mut branches, mut meta, mut rows) = (Vec::new(), Vec::new(), Vec::new());
     let mut active: Vec<usize> = (0..games).collect();
     loop {
@@ -221,7 +160,7 @@ pub fn study(nets: Nets, games: usize, first_id: u32, o: StudyOptions, rng: &mut
             g.step(&moves[pick]);
         }
     }
-    let values = rollout(nets, &mut branches, u32::MAX, 0.0, rng);
+    let values = rollout(Seats { nets, opponent: None }, &mut branches, u32::MAX, 0.0, rng);
     for (n, (v, first)) in values.iter().zip(&meta).enumerate() {
         s.moves[n * MOVE_META.len() + MOVE_META.len() - 1] = (v * 3.0).round() as i8 * if *first { 1 } else { -1 };
     }

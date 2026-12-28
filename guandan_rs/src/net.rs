@@ -1,6 +1,7 @@
 //! CPU inference for the policy (Q) and value networks. Inputs are sparse; hidden layers use `gemm`.
 
-use crate::features::Sparse;
+use crate::features::{self, Sparse};
+use crate::hand::Hand;
 use std::collections::HashMap;
 
 pub type Weights = HashMap<String, (Vec<usize>, Vec<f32>)>;
@@ -136,7 +137,15 @@ impl PolicyNet {
         if !concat && (h != s || h != action.outputs) {
             return Err("layer sizes do not fit together".into());
         }
+        if state[0].inputs != features::STATE_DIM || ![false, true].map(features::action_dim).contains(&action.inputs) {
+            return Err("network inputs do not match this engine".into());
+        }
         Ok(PolicyNet { state, action, head, concat })
+    }
+
+    /// Whether actions carry the plan columns.
+    pub fn plans(&self) -> bool {
+        self.action.inputs == features::action_dim(true)
     }
 
     /// One value per action, in order.
@@ -176,7 +185,18 @@ pub struct ValueNet(Vec<Dense>);
 
 impl ValueNet {
     pub fn load(weights: &Weights) -> Result<Self, String> {
-        Ok(ValueNet(load_seq(weights, "net")?))
+        let net = load_seq(weights, "net")?;
+        if ![features::FULL_DIM, features::FULL_PLAN_DIM].contains(&net[0].inputs) {
+            return Err("value network inputs do not match this engine".into());
+        }
+        Ok(ValueNet(net))
+    }
+    pub fn inputs(&self) -> usize {
+        self.0[0].inputs
+    }
+    /// Append the row this network expects. `learner`: the team to act is being trained against a fixed opponent.
+    pub fn encode(&self, g: &Hand, learner: bool, out: &mut Sparse) {
+        features::full_state(g, (self.inputs() == features::FULL_PLAN_DIM).then_some(learner), out);
     }
     pub fn forward(&self, x: &Sparse) -> Vec<f32> {
         let mut s = Scratch::default();

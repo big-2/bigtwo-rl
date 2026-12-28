@@ -4,6 +4,7 @@ mod features;
 mod hand;
 mod moves;
 mod net;
+mod plan;
 mod sim;
 mod study;
 
@@ -14,7 +15,7 @@ use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArra
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use sim::{Lookahead, Nets, Player, Samples, SelfPlay};
+use sim::{Lookahead, Nets, Player, Samples, Seats, SelfPlay};
 
 fn bad(e: impl ToString) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -105,16 +106,18 @@ impl PyHand {
         features::dense(s.row(0), features::STATE_DIM, &mut out);
         PyArray1::from_vec(py, out)
     }
-    fn full_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
+    #[pyo3(signature = (plans=false, learner=false))]
+    fn full_state<'py>(&self, py: Python<'py>, plans: bool, learner: bool) -> Bound<'py, PyArray1<u8>> {
         let (mut s, mut out) = (Default::default(), vec![]);
-        features::full_state(&self.0, &mut s);
-        features::dense(s.row(0), features::FULL_DIM, &mut out);
+        features::full_state(&self.0, plans.then_some(learner), &mut s);
+        features::dense(s.row(0), if plans { features::FULL_PLAN_DIM } else { features::FULL_DIM }, &mut out);
         PyArray1::from_vec(py, out)
     }
-    fn actions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u8>>> {
+    #[pyo3(signature = (plans=false))]
+    fn actions<'py>(&self, py: Python<'py>, plans: bool) -> PyResult<Bound<'py, PyArray2<u8>>> {
         let mut out = vec![];
-        self.1.iter().for_each(|m| features::action_dense(&self.0, m, &mut out));
-        PyArray1::from_vec(py, out).reshape([self.1.len(), features::ACTION_DIM])
+        self.1.iter().for_each(|m| features::action_dense(&self.0, m, plans, &mut out));
+        PyArray1::from_vec(py, out).reshape([self.1.len(), features::action_dim(plans)])
     }
     /// Q-value of each legal move.
     fn q(&self, nets: &PyNets) -> Vec<f32> {
@@ -122,14 +125,15 @@ impl PyHand {
         features::state(&self.0, &mut b.states);
         let mut n = [0; 16];
         features::action_base(&self.0, &mut n, &mut b.bases);
-        self.1.iter().for_each(|m| features::action_delta(&self.0, &n, m, &mut b.deltas));
+        self.1.iter().for_each(|m| features::action_delta(&self.0, &n, m, nets.policy.plans(), &mut b.deltas));
         b.sizes.push(self.1.len());
         nets.policy.forward(&b)
     }
     fn value(&self, nets: &PyNets) -> PyResult<f32> {
         let mut s = Default::default();
-        features::full_state(&self.0, &mut s);
-        Ok(nets.value.as_ref().ok_or(bad("no value network"))?.forward(&s)[0])
+        let value = nets.value.as_ref().ok_or(bad("no value network"))?;
+        value.encode(&self.0, false, &mut s);
+        Ok(value.forward(&s)[0])
     }
     /// The four hands after redealing what `viewer` cannot see.
     fn resampled<'py>(&self, py: Python<'py>, viewer: usize, seed: u64) -> PyResult<Bound<'py, PyArray2<u8>>> {
@@ -188,19 +192,21 @@ fn seeded(seed: u64, job: usize) -> Rng {
 /// `repeats=0` skips look-ahead and returns only the network's own estimates `q`.
 #[pyfunction]
 #[pyo3(signature = (nets, games, seed, threads=4, chunk=128, top_k=4, extra=1, repeats=1, depth=None, label_prob=0.1,
-                    value_prob=0.1, tau=0.0, look_tau=0.0, eps=0.0, tribute=0.5))]
+                    value_prob=0.1, tau=0.0, look_tau=0.0, eps=0.0, tribute=0.5, opponent=None))]
 #[allow(clippy::too_many_arguments)]
 fn self_play<'py>(
     py: Python<'py>, nets: &PyNets, games: usize, seed: u64, threads: usize, chunk: usize, top_k: usize, extra: usize,
     repeats: usize, depth: Option<u32>, label_prob: f32, value_prob: f32, tau: f32, look_tau: f32, eps: f32, tribute: f32,
+    opponent: Option<&PyNets>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if chunk == 0 {
         return Err(bad("chunk must be positive"));
     }
     let look = Lookahead { top_k, depth: depth.unwrap_or(u32::MAX), repeats, tau: look_tau, prior: 0.0 };
+    let seats = Seats { nets: nets.view(), opponent: opponent.map(|o| &o.policy) };
     let opts = SelfPlay { look, extra, label_prob, value_prob, tau, eps, tribute };
     let parts = py.detach(|| {
-        parallel(games, chunk, threads, |j, n| sim::self_play(nets.view(), n, opts, &mut seeded(seed, j)))
+        parallel(games, chunk, threads, |j, n| sim::self_play(seats, n, opts, &mut seeded(seed, j)))
     });
     let mut all = Samples::default();
     for mut p in parts {
@@ -218,11 +224,11 @@ fn self_play<'py>(
     let grid = |x: Vec<u8>, w: usize| { let n = x.len() / w; PyArray1::from_vec(py, x).reshape([n, w]) };
     let d = PyDict::new(py);
     d.set_item("states", grid(all.states, features::STATE_DIM)?)?;
-    d.set_item("actions", grid(all.actions, features::ACTION_DIM)?)?;
+    d.set_item("actions", grid(all.actions, features::action_dim(nets.policy.plans()))?)?;
     d.set_item("index", PyArray1::from_vec(py, all.index))?;
     d.set_item("targets", PyArray1::from_vec(py, all.targets))?;
     d.set_item("q", PyArray1::from_vec(py, all.q))?;
-    d.set_item("full", grid(all.full, features::FULL_DIM)?)?;
+    d.set_item("full", grid(all.full, nets.value.as_ref().map_or(features::FULL_DIM, |v| v.inputs()))?)?;
     d.set_item("outcomes", PyArray1::from_vec(py, all.outcomes))?;
     d.set_item("margins", PyArray1::from_vec(py, all.margins))?;
     d.set_item("decisions", all.decisions)?;
@@ -267,13 +273,13 @@ fn evaluate<'py>(
 }
 
 /// Fewest (plays, bombs) that empty a hand, minimising plays - bombs.
-#[pyfunction]
-fn plan(hand: PyReadonlyArray1<u8>, level: u8) -> PyResult<(u8, u8)> {
+#[pyfunction(name = "plan")]
+fn plan_hand(hand: PyReadonlyArray1<u8>, level: u8) -> PyResult<(u8, u8)> {
     let hand: moves::Counts = hand.as_slice().map_err(bad)?.try_into().map_err(|_| bad("expected 54 card counts"))?;
     if level > 12 {
         return Err(bad("level out of range"));
     }
-    Ok(study::plan(&hand, level))
+    Ok(plan::plan(&hand, level))
 }
 
 /// Log sampled self-play decisions and how each option turns out in the same deal. See `study.rs`.
@@ -325,10 +331,12 @@ fn guandan_engine(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tribute, m)?)?;
     m.add_function(wrap_pyfunction!(self_play, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate, m)?)?;
-    m.add_function(wrap_pyfunction!(plan, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_hand, m)?)?;
     m.add_function(wrap_pyfunction!(study_play, m)?)?;
     m.add("DECISION_META", study::DECISION_META.to_vec())?;
     m.add("MOVE_META", study::MOVE_META.to_vec())?;
     m.add("FULL_DIM", features::FULL_DIM)?;
+    m.add("FULL_PLAN_DIM", features::FULL_PLAN_DIM)?;
+    m.add("PLAN_DIM", features::PLAN_DIM)?;
     Ok(())
 }
