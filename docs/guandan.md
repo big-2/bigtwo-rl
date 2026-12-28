@@ -57,7 +57,8 @@ Baselines: `random` < `greedy` (weakest legal move, ignores teams) < `heuristic`
 Hand results use duplicate deals: each deal is played twice with teams swapped, so
 card luck largely cancels. `avg_levels` is levels won per hand, from -3 to +3.
 
-Strategy findings from self-play are in [guandan_strategy.md](guandan_strategy.md). They come from
+Strategy findings are in [guandan_strategy.md](guandan_strategy.md), with detail in
+[guandan_tables.md](guandan_tables.md). The measured ones come from
 `guandan_study.py` (logs decisions and plays out every kind of move; needs the Rust engine) and `guandan_charts.py`
 (turns the logs into tables). The `rules` agent plays by the guide's rule list alone.
 
@@ -92,7 +93,38 @@ v5 trained for about 3.7 hours on 4 CPU cores (1.9 million hands), starting from
 | heuristic | 82.8% | +1.89 |
 | greedy | 98.6% | +2.83 |
 
-Gains were slowing but had not stopped. `docs/guandan_strategy.md` describes how it plays.
+**v6** continues from v5 with one extra input: the fewest plays and bombs left after each move (`plans=True`). On fresh deals:
+
+| Opponent | Hands won | Levels per hand |
+|---|---|---|
+| v5 | 57.8% | +0.34 ± 0.01 |
+| v4 | 68.1% | +0.98 ± 0.05 |
+| heuristic | 84.5% | +1.98 ± 0.05 |
+| greedy | 98.2% | +2.85 ± 0.02 |
+
+A second round of training added little, so v6 has levelled off at this network size and compute.
+
+### How exploitable is it?
+Train a new player against a frozen one, then compare them on fresh deals. What it gains is a lower bound on how far
+the frozen player is from an equilibrium:
+```bash
+python examples/guandan_search_train.py --run-name exploit --init-from models/v6/best.pt \
+  --opponent models/v6/best.pt --benchmark models/v6/best.pt --minutes 40
+```
+After 40 minutes on 4 cores: 0.106 ± 0.008 against v5, 0.003 ± 0.007 against v6 (40,000 hands each).
+
+## Solving endgames
+`Endgame` in the Rust engine finds an equilibrium for a late position with hidden cards, using counterfactual regret
+minimisation (CFR+). It then computes each player's exact best reply, so every solution carries a certificate of how much anyone could still gain.
+```bash
+python examples/guandan_endgames.py models/v6/best.pt models/v5/best.pt --hands 1000 --seed 1 --max-nodes 40000 \
+  --out reads.npz                # add --uniform to ignore what earlier plays say about hidden cards
+python examples/guandan_endgame_report.py --blind blind.npz --reading reads.npz --names v6 v5
+```
+Results: [guandan_endgames.md](guandan_endgames.md). It handles up to 16 cards in total and 8 in one hand, ignores suits, and skips
+spots where a straight flush is possible.
+
+`agents/lock.py` proves when a hand cannot be stopped. `LockAgent` adds that to any agent; `rules` uses it already.
 
 ### Search during play
 `engine.evaluate(..., search_a=(candidates, worlds, depth, temperature, prior))` deals the unseen cards at random
@@ -112,6 +144,8 @@ v5 with search against v5 without, 3,000 hands each (+-0.025):
 
 The last two used different deals. Looking 10 decisions ahead costs twice as much as 4 for no clear gain, and
 sampling more worlds did not help.
+
+For v6, (4, 16, 4, 0, 0.1) still gains +0.11 ± 0.02 over v6 without search.
 
 Only `evaluate` supports this so far; `guandan_play.py` uses the network alone.
 

@@ -105,3 +105,14 @@ def test_only_matching_sizes_let_a_player_out():
     for _ in range(100):
         moves = legal_moves(np.bincount(rng.choice(FULL_DECK, 27, replace=False), minlength=54).tolist(), 3)
         assert {len(m.cards) for m in moves if not is_bomb(m)} <= {1, 2, 3, 5, 6}
+
+
+def test_guide_example():
+    """The worked example in docs/guandan_strategy.md: 7, 99, KKKK, and no bigger bomb unseen."""
+    hand, unseen = np.zeros(54, dtype=int), np.zeros(54, dtype=int)
+    hand[[5 * 4, 7 * 4, 7 * 4 + 1, *range(11 * 4, 11 * 4 + 4)]] = 1
+    unseen[[*range(8 * 4, 8 * 4 + 4), 12 * 4, 12 * 4 + 1, 53]] = 1  # TTTT, AA, big joker
+    lock = find_lock(hand, unseen, level=0, largest=4)
+    assert lock and len(lock.weak) == 2 and len(lock.stoppers) == 1
+    unseen[[12 * 4 + 2, 12 * 4 + 3]] = 1  # now AAAA is possible
+    assert find_lock(hand, unseen, level=0, largest=4) is None
