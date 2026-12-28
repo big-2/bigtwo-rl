@@ -1,13 +1,17 @@
 """Checks on the decision logs behind the strategy charts."""
 
+import importlib.util
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
 engine = pytest.importorskip("guandan_engine")
 
-from guandan_rl.agents import QNetwork  # noqa: E402
+from guandan_rl.agents import GreedyAgent, QNetwork, RulesAgent  # noqa: E402
 from guandan_rl.core.moves import BOMB, PASS  # noqa: E402
+from guandan_rl.training import evaluate_hands  # noqa: E402
 
 DECISION = {name: 5 * 54 + i for i, name in enumerate(engine.DECISION_META)}
 MOVE = {name: i for i, name in enumerate(engine.MOVE_META)}
@@ -62,3 +66,47 @@ def test_log_is_consistent(log):
     assert (log["prob"] <= log["share"] + 1e-5).all()
     sign = np.where(decisions[:, DECISION["seat"]] % 2 == 0, 1, -1)
     assert (log["result"] == sign * log["margins"][log["hand_id"]]).all()
+
+
+def test_charts_run_and_measure_the_logged_difference(tmp_path, capsys):
+    path = Path(__file__).parent.parent / "examples" / "guandan_charts.py"
+    spec = importlib.util.spec_from_file_location("guandan_charts", path)
+    charts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(charts)
+    torch.manual_seed(0)
+    nets = engine.Nets({k: v.numpy() for k, v in QNetwork(32).state_dict().items()})
+    for n in range(2):
+        np.savez(tmp_path / f"3_{n:04d}.npz", **engine.study_play(nets, 300, n, threads=2, label_prob=0.2, tau=1.0))
+    log = charts.Log(tmp_path, 3)
+    assert log.hands == 600 and log.hand.max() < 600
+    passing, beating = log.best(log.c["kind"] == PASS), log.best(log.c["normal"])
+    # Every option belongs to the decision it is filed under.
+    for rows in (passing, beating):
+        found = np.flatnonzero(rows >= 0)
+        assert (log.c["of"][rows[found]] == found).all()
+    both = (passing >= 0) & (beating >= 0)
+    gain = (log.c["margin"][beating[both]] - log.c["margin"][passing[both]]).mean()
+    log.compare("x", beating, passing, [("all", True)], least=1)
+    assert f"| {gain:+.2f} ±" in capsys.readouterr().out
+    # The passing player's cards must match the hand they are read from.
+    assert (log.cards[:, 3].sum(axis=1) == log.d["left_prev"]).all()
+    for section in (
+        charts.hand_value,
+        charts.mixing,
+        charts.leads,
+        charts.responses,
+        charts.partner,
+        charts.bombs,
+        charts.signals,
+    ):
+        section(log)
+    assert "nan" not in capsys.readouterr().out.lower()
+
+
+def test_rules_agent_plays_legally_and_beats_greedy():
+    result = evaluate_hands(RulesAgent(), GreedyAgent(), deals=30, seed=2)
+    assert result["win_rate"] > 0.75
+    weaker = evaluate_hands(RulesAgent(), RulesAgent(without=("plan",)), deals=30, seed=2)
+    assert weaker["win_rate"] > 0.75
+    with pytest.raises(ValueError, match="Unknown rules"):
+        RulesAgent(without=("nonsense",))

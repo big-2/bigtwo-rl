@@ -1,4 +1,4 @@
-"""Compare two agents. Specs: random, greedy, heuristic, or a checkpoint path."""
+"""Compare two agents. Specs: random, greedy, heuristic, rules, or a checkpoint path."""
 
 import argparse
 import json
