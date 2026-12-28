@@ -62,3 +62,13 @@ python train_money.py 12 24 win12 run/b512_30.net   # win bonus in cards, rounds
 
 The arena also prints the share of 50-game sessions in which the hero has the lowest card total: 79.5% for
 `balanced_12.net` against three `b512_30.net`, where 25% is break-even.
+
+Mixed table, wins and total cards left (`./target/release/fast table <bot,bot,bot,bot> <games> [seed]`, seats shuffled every
+game), average per 1,000 games over 100,000 games:
+
+| Bot | Wins | Cards left |
+|---|---|---|
+| `balanced_12.net` | 306 | 3,126 |
+| `b512_30.net` | 332 | 4,050 |
+| Strategist | 234 | 4,884 |
+| rule | 128 | 3,701 |
