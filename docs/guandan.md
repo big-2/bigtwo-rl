@@ -162,7 +162,9 @@ averaged weights.
 ## Web game (`guandan_web/`)
 
 A practice table that runs entirely in the browser: the Rust engine compiled to WebAssembly plus the
-networks as half-precision files (v6 is 4 MB). There is no server. Serve `guandan_web/site/` from any static host.
+networks as half-precision files (v6 is 4 MB). There is no server. `guandan_web/site/` is self-contained: serve it from any static host.
+It is its own service, separate from the Big Two site: on Vercel, a project of its own with `guandan_web/site` as
+the root directory (settings are in `site/vercel.json`; no build step, no environment variables).
 
 - **Play**: single hands or a full match from 2 to A with tribute, partner at the top, four bot strengths
   (v6 beats v4, v2 and v1 in 68%, 81% and 93% of hands).

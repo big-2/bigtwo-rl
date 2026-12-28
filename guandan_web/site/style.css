@@ -1,4 +1,3 @@
-/* Colours, card faces and type follow bigtwo-ui, so both games look like one family. */
 :root, :root[data-table=jade] { color-scheme: dark; --bg: #0c3a2c; --felt: #175443; --line: #377562; --ink: #fdf8ec; --dim: #a9cbbe; --on: #122620; --gold: #ffca49; --bad: #ffb4a6; }
 :root[data-table=ink] { color-scheme: dark; --bg: #141416; --felt: #29292d; --line: #48484e; --ink: #fdf8ec; --dim: #a9a8a1; --on: #141416; --gold: #ffca49; --bad: #ffb0a0; }
 :root[data-table=lacquer] { color-scheme: dark; --bg: #4d1111; --felt: #6d1f1b; --line: #94443a; --ink: #fdf8ec; --dim: #dfb5a6; --on: #3c0d0d; --gold: #ffca49; --bad: #ffcfc4; }
