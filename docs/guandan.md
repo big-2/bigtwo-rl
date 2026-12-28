@@ -57,7 +57,9 @@ Baselines: `random` < `greedy` (weakest legal move, ignores teams) < `heuristic`
 Hand results use duplicate deals: each deal is played twice with teams swapped, so
 card luck largely cancels. `avg_levels` is levels won per hand, from -3 to +3.
 
-Strategy findings from self-play are in [guandan_strategy.md](guandan_strategy.md).
+Strategy findings from self-play are in [guandan_strategy.md](guandan_strategy.md). They come from
+`guandan_study.py` (logs decisions and plays out every kind of move; needs the Rust engine) and `guandan_charts.py`
+(turns the logs into tables). The `rules` agent plays by the guide's rule list alone.
 
 ## Fast engine and search-guided training
 `guandan_rs/` is a Rust copy of the rules, features, network inference and self-play loop. Tests check it
@@ -90,7 +92,7 @@ v5 trained for about 3.7 hours on 4 CPU cores (1.9 million hands), starting from
 | heuristic | 82.8% | +1.89 |
 | greedy | 98.6% | +2.83 |
 
-Gains were slowing but had not stopped. `docs/guandan_strategy.md` still describes v4.
+Gains were slowing but had not stopped. `docs/guandan_strategy.md` describes how it plays.
 
 ### Search during play
 `engine.evaluate(..., search_a=(candidates, worlds, depth, temperature, prior))` deals the unseen cards at random

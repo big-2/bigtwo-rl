@@ -334,7 +334,7 @@ def bombs(log: Log) -> None:
     log.compare("By plays minus bombs left after it", bomb, pas, after, stuck, freq)
     for label, m in left:
         log.compare(f"Opponent has {label}, by plays minus bombs left after", bomb, pas, after, stuck & m, freq)
-    log.compare("By what you bomb", bomb, pas, values(d["kind"], range(1, BOMB)), stuck, freq)
+    log.compare("By what you bomb", bomb, pas, [(KIND_NAMES[k], d["kind"] == k) for k in range(1, BOMB)], stuck, freq)
     log.compare(
         "By position",
         bomb,
