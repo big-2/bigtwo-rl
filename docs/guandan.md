@@ -159,24 +159,13 @@ not yet trained on): they should stay close. The defaults use a larger window, f
 updates, a lower learning rate, suit-swap augmentation (D/C/S are interchangeable) and
 averaged weights.
 
-## Web game (`guandan_web/`)
+## Web game
 
-A practice table that runs entirely in the browser: the Rust engine compiled to WebAssembly plus the
-networks as half-precision files (v6 is 4 MB). There is no server. `guandan_web/site/` is self-contained: serve it from any static host.
-It is its own service, separate from the Big Two site: on Vercel, a project of its own with `guandan_web/site` as
-the root directory (settings are in `site/vercel.json`; no build step, no environment variables).
-
-- **Play**: single hands or a full match from 2 to A with tribute, partner at the top, four bot strengths
-  (v6 beats v4, v2 and v1 in 68%, 81% and 93% of hands).
-- **Coach**: compares each move with v6. Moves v6 gives under 4% are replayed against its choice in 150
-  sampled deals. They are called mistakes only if they cost over 0.1 levels and over two standard errors.
-  The samples treat every split of the unseen cards as equally likely, whatever players' passes suggest.
-- **Drills**: positions from fresh v6 games where its first choice is above 70%, plus counting plays.
-- **Progress**: kept in the browser, and in the page's private database when hosted as a claude.ai artifact.
+The playable game lives in its own repository, `jmanchuck/guandan`, and is deployed on its own. It holds a copy of
+the engine files `features`, `hand`, `moves`, `net`, `plan` and `sim` from `guandan_rs/src`. After changing the rules
+or training a new network here, copy those files over and refresh its data:
 
 ```bash
-python -m http.server 8000 -d guandan_web/site   # play locally
-guandan_web/build.sh                             # rebuild engine.wasm (needs the wasm32-unknown-unknown target)
-python guandan_web/export_net.py models/guandan_v6b/best.pt guandan_web/site/nets/v6.json
-guandan_web/tests/run.sh                         # engine against Python, plus match scoring and coaching rules
+python -m guandan_rl.export_web_net models/guandan_v6b/best.pt ../guandan/site/nets/v6.json
+python -m guandan_rl.export_web_cases models/guandan_v6b/best.pt ../guandan/tests/cases.json
 ```

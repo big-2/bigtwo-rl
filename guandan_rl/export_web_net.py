@@ -2,7 +2,7 @@
 
 The file is one JSON string holding base64, because some static hosts (claude.ai artifacts) refuse to serve .bin files.
 
-    python guandan_web/export_net.py models/guandan_v6b/best.pt guandan_web/site/nets/v6.json
+    python -m guandan_rl.export_web_net models/guandan_v6b/best.pt ../guandan/site/nets/v6.json
 """
 
 import base64

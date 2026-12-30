@@ -1,4 +1,7 @@
-"""Write positions and answers from the Python rules and network, for engine.test.mjs to compare with."""
+"""Write positions and answers for the web game's engine tests to compare with.
+
+    python -m guandan_rl.export_web_cases models/guandan_v6b/best.pt ../guandan/tests/cases.json
+"""
 
 import json
 import sys
